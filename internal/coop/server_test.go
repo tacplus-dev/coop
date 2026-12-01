@@ -623,6 +623,7 @@ func TestCancelPigeonCarriesTraceID(t *testing.T) {
 	}
 	h.wantTrace(t, "trace-cancel", m, rec, 1, 1) // ENDED; "ended: done"
 	h.wantRuns(t, "trace-cancel", c, "fetch", "put")
+	wantStops(t, runner, "trace-cancel")
 }
 
 func TestGetPigeonCarriesTraceID(t *testing.T) {
@@ -639,7 +640,6 @@ func TestGetPigeonCarriesTraceID(t *testing.T) {
 	}
 	h.wantTrace(t, "trace-get", m, rec, 0, 0)
 	h.wantRuns(t, "trace-get", c, "fetch")
-	wantStops(t, runner, "trace-cancel")
 }
 
 func TestOnMessageCarriesTraceID(t *testing.T) {
