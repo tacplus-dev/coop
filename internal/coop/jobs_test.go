@@ -72,7 +72,7 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	cfg := jobsCfg()
 	run := liveRun("01abc", pb.RunState_RUN_STATE_REQUESTED)
 
-	id, err := r.Start(ctx, cfg, run, cfg.Kinds[0], []byte("task"))
+	id, err := r.Start(ctx, cfg, run, cfg.Kinds[0], []byte("task"), "trace-start")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +83,10 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	// The identity is terminal and lives no longer than the bootstrap cap.
 	if m := mint.minted[0]; !m.GetTerminal() || m.GetWorkloadName() != "pigeon-01abc" || m.GetExp() != 1_700_000_000+300 || m.GetParentSpiffeId() != dogAcme {
 		t.Fatalf("mint request %v", m)
+	}
+	// The mint is caused by the request that started the pigeon: it carries its trace.
+	if m := mint.minted[0]; m.GetTraceId() != "trace-start" {
+		t.Fatalf("mint request carries trace_id %q, want %q", m.GetTraceId(), "trace-start")
 	}
 	secret, err := client.CoreV1().Secrets("schematic-pigeons").Get(ctx, "pigeon-01abc", metav1.GetOptions{})
 	if err != nil {
@@ -149,10 +153,10 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 
 	// A kind with a bad quantity or no image never reaches the cluster.
 	bad := &pb.Kind{Name: "bad", Image: "x", Cpu: "lots"}
-	if _, err := r.Start(ctx, cfg, liveRun("01bad", pb.RunState_RUN_STATE_REQUESTED), bad, nil); err == nil || !strings.Contains(err.Error(), "cpu") {
+	if _, err := r.Start(ctx, cfg, liveRun("01bad", pb.RunState_RUN_STATE_REQUESTED), bad, nil, ""); err == nil || !strings.Contains(err.Error(), "cpu") {
 		t.Fatalf("bad cpu: %v", err)
 	}
-	if _, err := r.Start(ctx, cfg, liveRun("01img", pb.RunState_RUN_STATE_REQUESTED), &pb.Kind{Name: "noimg"}, nil); err == nil || !strings.Contains(err.Error(), "no image") {
+	if _, err := r.Start(ctx, cfg, liveRun("01img", pb.RunState_RUN_STATE_REQUESTED), &pb.Kind{Name: "noimg"}, nil, ""); err == nil || !strings.Contains(err.Error(), "no image") {
 		t.Fatalf("no image: %v", err)
 	}
 	if len(mint.minted) != 1 {
@@ -167,7 +171,7 @@ func TestJobRunnerStopCheckReconcile(t *testing.T) {
 	r := &JobRunner{Client: client, Mint: mint, FleetNamespace: "schematic", Now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
 	cfg := jobsCfg()
 	run := liveRun("01abc", pb.RunState_RUN_STATE_REQUESTED)
-	id, err := r.Start(ctx, cfg, run, cfg.Kinds[0], nil)
+	id, err := r.Start(ctx, cfg, run, cfg.Kinds[0], nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,11 +217,11 @@ func TestJobRunnerStopCheckReconcile(t *testing.T) {
 
 	// Reconcile: an orphan Job is deleted; a live run without a Job is returned.
 	orphan := liveRun("01orphan", pb.RunState_RUN_STATE_REQUESTED)
-	if _, err := r.Start(ctx, cfg, orphan, cfg.Kinds[0], nil); err != nil {
+	if _, err := r.Start(ctx, cfg, orphan, cfg.Kinds[0], nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	kept := liveRun("01kept", pb.RunState_RUN_STATE_REQUESTED)
-	if _, err := r.Start(ctx, cfg, kept, cfg.Kinds[0], nil); err != nil {
+	if _, err := r.Start(ctx, cfg, kept, cfg.Kinds[0], nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	kept.State = pb.RunState_RUN_STATE_RUNNING
@@ -285,12 +289,12 @@ func TestJobRunnerRunsEachTenantInItsOwnNamespace(t *testing.T) {
 	cfg := twoTenantCfg()
 
 	a := liveRun("01aaa", pb.RunState_RUN_STATE_REQUESTED)
-	idA, err := r.Start(ctx, cfg, a, cfg.Kinds[0], nil)
+	idA, err := r.Start(ctx, cfg, a, cfg.Kinds[0], nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	b := globexRun("01bbb", pb.RunState_RUN_STATE_REQUESTED)
-	idB, err := r.Start(ctx, cfg, b, cfg.Kinds[0], nil)
+	idB, err := r.Start(ctx, cfg, b, cfg.Kinds[0], nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +331,7 @@ func TestJobRunnerRunsEachTenantInItsOwnNamespace(t *testing.T) {
 	// A tenant with no entry is refused before its identity is minted.
 	other := liveRun("01ccc", pb.RunState_RUN_STATE_REQUESTED)
 	other.TenantNamespace = "/tenants/initech"
-	if _, err := r.Start(ctx, cfg, other, cfg.Kinds[0], nil); err == nil || !strings.Contains(err.Error(), "/tenants/initech") {
+	if _, err := r.Start(ctx, cfg, other, cfg.Kinds[0], nil, ""); err == nil || !strings.Contains(err.Error(), "/tenants/initech") {
 		t.Fatalf("unmapped tenant: %v", err)
 	}
 	if len(mint.minted) != 2 {
@@ -360,18 +364,18 @@ func TestJobRunnerReconcilesEveryTenantNamespace(t *testing.T) {
 	cfg := twoTenantCfg()
 
 	kept := liveRun("01kept", pb.RunState_RUN_STATE_REQUESTED)
-	if _, err := r.Start(ctx, cfg, kept, cfg.Kinds[0], nil); err != nil {
+	if _, err := r.Start(ctx, cfg, kept, cfg.Kinds[0], nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	kept.State = pb.RunState_RUN_STATE_RUNNING
 	orphan := globexRun("01orphan", pb.RunState_RUN_STATE_REQUESTED)
-	if _, err := r.Start(ctx, cfg, orphan, cfg.Kinds[0], nil); err != nil {
+	if _, err := r.Start(ctx, cfg, orphan, cfg.Kinds[0], nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	// A Job with a live run's label in a namespace that is not the run's is
 	// not that run's pigeon: it is deleted, and the run is missing.
 	stray := globexRun("01stray", pb.RunState_RUN_STATE_REQUESTED)
-	if _, err := r.Start(ctx, cfg, stray, cfg.Kinds[0], nil); err != nil {
+	if _, err := r.Start(ctx, cfg, stray, cfg.Kinds[0], nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	stray.State, stray.JobNamespace = pb.RunState_RUN_STATE_RUNNING, "tac-seatrials-acme0001"
@@ -420,7 +424,7 @@ func TestJobRunnerOneNamespaceLayout(t *testing.T) {
 	r := &JobRunner{Client: client, Mint: &fakeMint{}, FleetNamespace: "schematic", Now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
 	cfg := jobsCfg()
 	run := globexRun("01one", pb.RunState_RUN_STATE_REQUESTED)
-	if _, err := r.Start(ctx, cfg, run, cfg.Kinds[0], nil); err != nil {
+	if _, err := r.Start(ctx, cfg, run, cfg.Kinds[0], nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if run.GetJobNamespace() != "schematic-pigeons" {
@@ -435,7 +439,7 @@ func TestJobRunnerOneNamespaceLayout(t *testing.T) {
 		t.Fatalf("pre-#17 run reconciled: %v %v", missing, err)
 	}
 	cfg.PigeonsNamespace = ""
-	if _, err := r.Start(ctx, cfg, globexRun("01none", pb.RunState_RUN_STATE_REQUESTED), cfg.Kinds[0], nil); err == nil || !strings.Contains(err.Error(), "no pigeons namespace") {
+	if _, err := r.Start(ctx, cfg, globexRun("01none", pb.RunState_RUN_STATE_REQUESTED), cfg.Kinds[0], nil, ""); err == nil || !strings.Contains(err.Error(), "no pigeons namespace") {
 		t.Fatalf("no namespace at all: %v", err)
 	}
 }

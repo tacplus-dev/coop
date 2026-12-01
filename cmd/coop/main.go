@@ -101,18 +101,19 @@ func run() error {
 }
 
 // runState is coop.RunState over the generated CoopState client: the live
-// runs live in kernel state under the run id.
+// runs live in kernel state under the run id. Each call takes the helper's
+// traced form, which puts trace on the request and none on the stored value.
 type runState struct{ c *coop_state.StateClient }
 
-func (r runState) Fetch(ctx context.Context, runID string) (*pb.LiveRun, error) {
-	return r.c.FetchRuns(ctx, runID)
+func (r runState) Fetch(ctx context.Context, runID, trace string) (*pb.LiveRun, error) {
+	return r.c.FetchRunsTraced(ctx, runID, trace)
 }
-func (r runState) Put(ctx context.Context, run *pb.LiveRun) error {
-	_, err := r.c.PutRuns(ctx, run.GetRunId(), run)
+func (r runState) Put(ctx context.Context, run *pb.LiveRun, trace string) error {
+	_, err := r.c.PutRunsTraced(ctx, run.GetRunId(), run, trace)
 	return err
 }
-func (r runState) All(ctx context.Context) (map[string]*pb.LiveRun, error) {
-	return r.c.FetchAllRuns(ctx)
+func (r runState) All(ctx context.Context, trace string) (map[string]*pb.LiveRun, error) {
+	return r.c.FetchAllRunsTraced(ctx, trace)
 }
 
 // jobRunner is MODE_JOBS when this coop runs in a cluster with an API token

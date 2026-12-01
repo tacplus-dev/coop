@@ -140,7 +140,7 @@ func TestPigeonRunRefusedWhileRedoUnreachable(t *testing.T) {
 	h.store.unreachable = true
 	_, err := h.s.CreatePigeon(ctx, dog, h.request("echo.ping"))
 	wantCode(t, err, codes.Unavailable, "redo unreachable")
-	if all, _ := h.runs.All(ctx); len(all) != 0 || len(h.records) != 0 {
+	if all, _ := h.runs.All(ctx, ""); len(all) != 0 || len(h.records) != 0 {
 		t.Fatalf("a refused run was kept: runs %v, records %v", all, h.records)
 	}
 
@@ -180,7 +180,7 @@ func TestPigeonRunRefusalsReachTheCaller(t *testing.T) {
 		h.store.refuse = refused
 		_, err := h.s.CreatePigeon(ctx, as(dogAcme, acme), h.request("echo.ping"))
 		wantCode(t, err, want, "recording the run")
-		if all, _ := h.runs.All(ctx); len(all) != 0 {
+		if all, _ := h.runs.All(ctx, ""); len(all) != 0 {
 			t.Fatalf("%v: a refused run was kept: %v", refused, all)
 		}
 	}
@@ -193,7 +193,7 @@ func TestPigeonRunNeedsATenant(t *testing.T) {
 	h := newHarness(t, mockCfg())
 	_, err := h.s.CreatePigeon(ctx, as("spiffe://local.dev/system/services/someone", "/system"), h.request("echo.ping"))
 	wantCode(t, err, codes.FailedPrecondition, "names no tenant")
-	if all, _ := h.runs.All(ctx); len(all) != 0 || len(h.store.inserts) != 0 {
+	if all, _ := h.runs.All(ctx, ""); len(all) != 0 || len(h.store.inserts) != 0 {
 		t.Fatalf("a run with no tenant was kept: runs %v, writes %v", all, h.store.inserts)
 	}
 }
@@ -208,7 +208,7 @@ func TestTransitionAlreadyRecorded(t *testing.T) {
 		return &pb.LiveRun{RunId: "01dup", ThreadId: "01dup", TenantNamespace: acme, CallerSpiffeId: dogAcme, Kind: "echo.ping",
 			State: pb.RunState_RUN_STATE_STARTING, Seq: 2}
 	}
-	if err := h.runs.Put(ctx, run()); err != nil {
+	if err := h.runs.Put(ctx, run(), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.s.record(ctx, &pb.PigeonRun{RecordId: "01dup/3", RunId: "01dup", TenantNamespace: acme, CallerSpiffeId: dogAcme,
@@ -219,21 +219,21 @@ func TestTransitionAlreadyRecorded(t *testing.T) {
 	if err := h.s.transition(ctx, run(), pb.RunState_RUN_STATE_ENDED, pb.EndReason_END_REASON_DONE, nil, "trace-retry"); err != nil {
 		t.Fatalf("retried transition: %v", err)
 	}
-	if got, _ := h.runs.Fetch(ctx, "01dup"); got.GetState() != pb.RunState_RUN_STATE_ENDED || got.GetSeq() != 3 {
+	if got, _ := h.runs.Fetch(ctx, "01dup", ""); got.GetState() != pb.RunState_RUN_STATE_ENDED || got.GetSeq() != 3 {
 		t.Fatalf("live run after the retry: %v", got)
 	}
 	if g := h.store.gets[len(h.store.gets)-1]; g.GetRecordId() != "01dup/3" || g.GetTargetTenant() != acmeTid || g.GetTraceId() != "trace-retry" {
 		t.Fatalf("read back with %v", g)
 	}
 
-	if err := h.runs.Put(ctx, run()); err != nil {
+	if err := h.runs.Put(ctx, run(), ""); err != nil {
 		t.Fatal(err)
 	}
 	err := h.s.transition(ctx, run(), pb.RunState_RUN_STATE_ENDED, pb.EndReason_END_REASON_KILLED, nil, "")
 	if status.Code(err) != codes.Aborted {
 		t.Fatalf("transition over another's row: %v, want ABORTED", err)
 	}
-	if got, _ := h.runs.Fetch(ctx, "01dup"); got.GetState() != pb.RunState_RUN_STATE_STARTING {
+	if got, _ := h.runs.Fetch(ctx, "01dup", ""); got.GetState() != pb.RunState_RUN_STATE_STARTING {
 		t.Fatalf("an aborted transition changed the live run: %v", got)
 	}
 }
