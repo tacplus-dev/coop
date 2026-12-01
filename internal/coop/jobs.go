@@ -95,9 +95,9 @@ func jobNamespace(cfg *pb.Config, run *pb.LiveRun) string {
 	return cfg.GetPigeonsNamespace()
 }
 
-// Start mints the pigeon's identity, writes the run's Secret and creates its
-// Job. The pigeon's SPIFFE id is the minted token's subject.
-func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, kind *pb.Kind, _ []byte) (string, error) {
+// Start mints the pigeon's identity, under trace, writes the run's Secret and
+// creates its Job. The pigeon's SPIFFE id is the minted token's subject.
+func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, kind *pb.Kind, _ []byte, trace string) (string, error) {
 	ns := PigeonsNamespace(cfg, run.GetTenantNamespace())
 	if ns == "" {
 		return "", fmt.Errorf("coop config names no pigeons namespace for %s", run.GetTenantNamespace())
@@ -123,10 +123,8 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 	// The pigeon is minted under the dog that asked for it (the coop is the
 	// fleet's workload broker, kernel Delegate.workload_broker), so its
 	// identity is <dog>/workloads/pigeon-<run>, in the dog's tenant.
-	// WorkloadMintRequest has no trace_id to carry the request's yet
-	// (tacplus-dev/tacplus#313).
 	minted, err := r.Mint.MintWorkload(ctx, &tokenrequest_pb.WorkloadMintRequest{
-		WorkloadName: jobName(run), Terminal: true, Exp: exp.Unix(), ParentSpiffeId: run.GetCallerSpiffeId(),
+		WorkloadName: jobName(run), Terminal: true, Exp: exp.Unix(), ParentSpiffeId: run.GetCallerSpiffeId(), TraceId: trace,
 	})
 	if err != nil {
 		return "", fmt.Errorf("minting the pigeon's identity: %w", err)

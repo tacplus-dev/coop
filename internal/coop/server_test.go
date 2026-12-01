@@ -38,33 +38,40 @@ func as(spiffe, tenant string) *servicemanager.Caller {
 	return servicemanager.NewCaller(tok, "")
 }
 
-// fakeRuns is RunState in memory.
+// fakeRuns is RunState in memory; calls is each call made of it, with the
+// trace_id it carried.
 type fakeRuns struct {
-	mu   sync.Mutex
-	runs map[string]*pb.LiveRun
+	mu    sync.Mutex
+	runs  map[string]*pb.LiveRun
+	calls []runsCall
 }
 
-func (f *fakeRuns) Fetch(_ context.Context, id string) (*pb.LiveRun, error) {
+type runsCall struct{ op, trace string }
+
+func (f *fakeRuns) Fetch(_ context.Context, id, trace string) (*pb.LiveRun, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.calls = append(f.calls, runsCall{"fetch", trace})
 	r, ok := f.runs[id]
 	if !ok {
 		return nil, nil
 	}
 	return proto.Clone(r).(*pb.LiveRun), nil
 }
-func (f *fakeRuns) Put(_ context.Context, r *pb.LiveRun) error {
+func (f *fakeRuns) Put(_ context.Context, r *pb.LiveRun, trace string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.calls = append(f.calls, runsCall{"put", trace})
 	if f.runs == nil {
 		f.runs = map[string]*pb.LiveRun{}
 	}
 	f.runs[r.GetRunId()] = proto.Clone(r).(*pb.LiveRun)
 	return nil
 }
-func (f *fakeRuns) All(_ context.Context) (map[string]*pb.LiveRun, error) {
+func (f *fakeRuns) All(_ context.Context, trace string) (map[string]*pb.LiveRun, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.calls = append(f.calls, runsCall{"all", trace})
 	out := map[string]*pb.LiveRun{}
 	for k, v := range f.runs {
 		out[k] = proto.Clone(v).(*pb.LiveRun)
@@ -422,17 +429,17 @@ func TestTickLeavesARequestedRunAlone(t *testing.T) {
 	h := newHarness(t, mockCfg())
 	run := &pb.LiveRun{RunId: "01req", TenantNamespace: acme, CallerSpiffeId: dogAcme, Kind: "echo.ping",
 		State: pb.RunState_RUN_STATE_REQUESTED, DeadlineMs: h.now.Add(10 * time.Minute).UnixMilli(), CreatedMs: h.now.UnixMilli()}
-	if err := h.runs.Put(ctx, run); err != nil {
+	if err := h.runs.Put(ctx, run, ""); err != nil {
 		t.Fatal(err)
 	}
 	h.s.Tick(ctx)
-	got, _ := h.runs.Fetch(ctx, "01req")
+	got, _ := h.runs.Fetch(ctx, "01req", "")
 	if got.GetState() != pb.RunState_RUN_STATE_REQUESTED {
 		t.Fatalf("tick touched a run still being started: %v", got)
 	}
 	h.now = h.now.Add(61 * time.Second)
 	h.s.Tick(ctx)
-	got, _ = h.runs.Fetch(ctx, "01req")
+	got, _ = h.runs.Fetch(ctx, "01req", "")
 	if got.GetState() != pb.RunState_RUN_STATE_ENDED || got.GetEndReason() != pb.EndReason_END_REASON_FAILED {
 		t.Fatalf("an abandoned REQUESTED run must end FAILED: %v", got)
 	}
@@ -478,16 +485,18 @@ func TestNewRunID(t *testing.T) {
 
 // ---------------------------------------------------------------- trace_id
 
-// traceRunner is a Runner that remembers the trace_id each Stop carried; it
-// can fail Start, and Reconcile returns missing.
+// traceRunner is a Runner that remembers the trace_id each Start and Stop
+// carried; it can fail Start, and Reconcile returns missing.
 type traceRunner struct {
 	mockRunner
 	failStart bool
 	missing   []*pb.LiveRun
+	starts    []string
 	stops     []string
 }
 
-func (r *traceRunner) Start(context.Context, *pb.Config, *pb.LiveRun, *pb.Kind, []byte) (string, error) {
+func (r *traceRunner) Start(_ context.Context, _ *pb.Config, _ *pb.LiveRun, _ *pb.Kind, _ []byte, trace string) (string, error) {
+	r.starts = append(r.starts, trace)
 	if r.failStart {
 		return "", errors.New("no pigeon today")
 	}
@@ -543,6 +552,22 @@ func (h *harness) wantTrace(t *testing.T, trace string, m, r, wantMsgs, wantRecs
 	}
 }
 
+// wantRuns: the RunState calls made since calls[c] are ops, in order, and
+// every one of them carries trace.
+func (h *harness) wantRuns(t *testing.T, trace string, c int, ops ...string) {
+	t.Helper()
+	var got []string
+	for _, call := range h.runs.calls[c:] {
+		got = append(got, call.op)
+		if call.trace != trace {
+			t.Fatalf("RunState %s carries trace_id %q, want %q", call.op, call.trace, trace)
+		}
+	}
+	if strings.Join(got, ",") != strings.Join(ops, ",") {
+		t.Fatalf("RunState calls %q, want %q", got, ops)
+	}
+}
+
 func wantStops(t *testing.T, r *traceRunner, want ...string) {
 	t.Helper()
 	if strings.Join(r.stops, ",") != strings.Join(want, ",") {
@@ -559,6 +584,7 @@ func TestCreatePigeonCarriesTraceID(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.wantTrace(t, "trace-create", 0, 0, 0, 2) // REQUESTED, STARTING
+	h.wantRuns(t, "trace-create", 0, "all", "put", "put")
 	// The live run is stored, and a stored type never keeps a trace.
 	for _, run := range h.runs.runs {
 		if run.GetTraceId() != "" {
@@ -570,10 +596,15 @@ func TestCreatePigeonCarriesTraceID(t *testing.T) {
 	// FROM_COOP message carry the request's trace too.
 	runner := &traceRunner{failStart: true}
 	hj := jobsHarness(t, runner, mockCfg())
+	c := len(hj.runs.calls)
 	if _, err := hj.s.CreatePigeon(ctx, as(dogAcme, acme), r); err == nil {
 		t.Fatal("want the start to fail")
 	}
 	hj.wantTrace(t, "trace-create", 0, 0, 1, 2) // REQUESTED, ENDED; "ended: start failed"
+	hj.wantRuns(t, "trace-create", c, "all", "put", "put")
+	if strings.Join(runner.starts, ",") != "trace-create" {
+		t.Fatalf("Start carried trace_ids %q", runner.starts)
+	}
 	wantStops(t, runner, "trace-create")
 }
 
@@ -586,12 +617,29 @@ func TestCancelPigeonCarriesTraceID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, rec := len(h.msgs), len(h.records)
+	m, rec, c := len(h.msgs), len(h.records), len(h.runs.calls)
 	if _, err := h.s.CancelPigeon(ctx, dog, &pb.CancelPigeonRequest{RunId: tk.GetRunId(), TraceId: "trace-cancel"}); err != nil {
 		t.Fatal(err)
 	}
 	h.wantTrace(t, "trace-cancel", m, rec, 1, 1) // ENDED; "ended: done"
+	h.wantRuns(t, "trace-cancel", c, "fetch", "put")
 	wantStops(t, runner, "trace-cancel")
+}
+
+func TestGetPigeonCarriesTraceID(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, mockCfg())
+	dog := as(dogAcme, acme)
+	tk, err := h.s.CreatePigeon(ctx, dog, h.request("echo.ping"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, rec, c := len(h.msgs), len(h.records), len(h.runs.calls)
+	if _, err := h.s.GetPigeon(ctx, dog, &pb.GetPigeonRequest{RunId: tk.GetRunId(), TraceId: "trace-get"}); err != nil {
+		t.Fatal(err)
+	}
+	h.wantTrace(t, "trace-get", m, rec, 0, 0)
+	h.wantRuns(t, "trace-get", c, "fetch")
 }
 
 func TestOnMessageCarriesTraceID(t *testing.T) {
@@ -604,34 +652,37 @@ func TestOnMessageCarriesTraceID(t *testing.T) {
 	}
 
 	// The mock pigeon: Ready, the RUNNING record and the Result.
-	m, rec := len(h.msgs), len(h.records)
+	m, rec, c := len(h.msgs), len(h.records), len(h.runs.calls)
 	task := h.toPigeon(tk, dogAcme, "echo.ping")
 	task.TraceId = "trace-task"
 	if err := h.s.OnMessage(ctx, task, nil); err != nil {
 		t.Fatal(err)
 	}
 	h.wantTrace(t, "trace-task", m, rec, 2, 1)
+	h.wantRuns(t, "trace-task", c, "fetch", "put")
 
 	// No such run: PIGEON_GONE never_created.
-	m, rec = len(h.msgs), len(h.records)
+	m, rec, c = len(h.msgs), len(h.records), len(h.runs.calls)
 	nope := h.toPigeon(&pb.PigeonTicket{RunId: "nope", ThreadId: "nope"}, dogAcme, "echo.ping")
 	nope.TraceId = "trace-nope"
 	if err := h.s.OnMessage(ctx, nope, nil); err != nil {
 		t.Fatal(err)
 	}
 	h.wantTrace(t, "trace-nope", m, rec, 1, 0)
+	h.wantRuns(t, "trace-nope", c, "fetch")
 
 	// An ended run: PIGEON_GONE with its reason.
 	if _, err := h.s.CancelPigeon(ctx, dog, &pb.CancelPigeonRequest{RunId: tk.GetRunId()}); err != nil {
 		t.Fatal(err)
 	}
-	m, rec = len(h.msgs), len(h.records)
+	m, rec, c = len(h.msgs), len(h.records), len(h.runs.calls)
 	late := h.toPigeon(tk, dogAcme, "echo.ping")
 	late.TraceId = "trace-late"
 	if err := h.s.OnMessage(ctx, late, nil); err != nil {
 		t.Fatal(err)
 	}
 	h.wantTrace(t, "trace-late", m, rec, 1, 0)
+	h.wantRuns(t, "trace-late", c, "fetch")
 
 	// A kind gone from the config under a live run: PIGEON_GONE failed.
 	tk, err = h.s.CreatePigeon(ctx, dog, h.request("echo.ping"))
@@ -643,13 +694,14 @@ func TestOnMessageCarriesTraceID(t *testing.T) {
 	if err := h.s.CoopConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	m, rec = len(h.msgs), len(h.records)
+	m, rec, c = len(h.msgs), len(h.records), len(h.runs.calls)
 	orphan := h.toPigeon(tk, dogAcme, "echo.ping")
 	orphan.TraceId = "trace-orphan"
 	if err := h.s.OnMessage(ctx, orphan, nil); err != nil {
 		t.Fatal(err)
 	}
 	h.wantTrace(t, "trace-orphan", m, rec, 1, 0)
+	h.wantRuns(t, "trace-orphan", c, "fetch")
 }
 
 func TestCoopConfigCarriesTraceID(t *testing.T) {
@@ -664,6 +716,7 @@ func TestCoopConfigCarriesTraceID(t *testing.T) {
 	cfg.TraceId = "trace-config"
 	h := jobsHarness(t, runner, cfg)
 	h.wantTrace(t, "trace-config", 0, 0, 1, 1)
+	h.wantRuns(t, "trace-config", 0, "all", "put")
 	wantStops(t, runner, "trace-config")
 
 	// A pause ends the tenant's live runs under the trace of the config that paused it.
@@ -671,7 +724,7 @@ func TestCoopConfigCarriesTraceID(t *testing.T) {
 	if _, err := h.s.CreatePigeon(ctx, as(dogAcme, acme), h.request("echo.ping")); err != nil {
 		t.Fatal(err)
 	}
-	m, rec := len(h.msgs), len(h.records)
+	m, rec, c := len(h.msgs), len(h.records), len(h.runs.calls)
 	runner.stops = nil
 	cfg = mockCfg()
 	cfg.Mode = pb.Mode_MODE_JOBS
@@ -681,6 +734,7 @@ func TestCoopConfigCarriesTraceID(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.wantTrace(t, "trace-pause", m, rec, 1, 1)
+	h.wantRuns(t, "trace-pause", c, "all", "put")
 	wantStops(t, runner, "trace-pause")
 }
 
@@ -695,9 +749,10 @@ func TestTickCarriesNoTraceID(t *testing.T) {
 	if _, err := h.s.CreatePigeon(ctx, as(dogAcme, acme), r); err != nil {
 		t.Fatal(err)
 	}
-	m, rec := len(h.msgs), len(h.records)
+	m, rec, c := len(h.msgs), len(h.records), len(h.runs.calls)
 	h.now = h.now.Add(61 * time.Second)
 	h.s.Tick(ctx)
 	h.wantTrace(t, "", m, rec, 1, 1)
+	h.wantRuns(t, "", c, "all", "put")
 	wantStops(t, runner, "")
 }

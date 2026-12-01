@@ -31,23 +31,25 @@ import (
 )
 
 // RunState is the live runs, in kernel state; the generated StateClient
-// satisfies it through runStateClient in main. Its calls carry no trace_id:
-// the generated StateClient helpers take none (tacplus-dev/tacplus#313).
+// satisfies it through runState in main, with its traced helper forms
+// (tacplus-dev/tacplus#327). Each call carries trace, the trace_id of what
+// caused it, "" when nothing did; the stored LiveRun keeps none.
 type RunState interface {
-	Fetch(ctx context.Context, runID string) (*pb.LiveRun, error)
-	Put(ctx context.Context, run *pb.LiveRun) error
-	All(ctx context.Context) (map[string]*pb.LiveRun, error)
+	Fetch(ctx context.Context, runID, trace string) (*pb.LiveRun, error)
+	Put(ctx context.Context, run *pb.LiveRun, trace string) error
+	All(ctx context.Context, trace string) (map[string]*pb.LiveRun, error)
 }
 
 // Runner starts and stops the thing that is a pigeon: a Kubernetes Job with
 // a minted identity (JobRunner), or nothing at all in MOCK mode. Start returns
 // the pigeon's SPIFFE id, which the dog expects FROM_PIGEON messages from.
-// Stop carries the trace_id of what stopped the pigeon, "" when nothing did.
+// Start carries the trace_id of the request that started the pigeon, Stop
+// that of what stopped it, "" when nothing did.
 // Check says whether the pigeon ended on its own, and how; Reconcile, at the
 // coop's start, drops what has no live run and returns the live runs that
 // have no pigeon.
 type Runner interface {
-	Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, kind *pb.Kind, task []byte) (pigeonSpiffeID string, err error)
+	Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, kind *pb.Kind, task []byte, trace string) (pigeonSpiffeID string, err error)
 	Stop(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, trace string) error
 	Check(ctx context.Context, cfg *pb.Config, run *pb.LiveRun) (ended bool, reason pb.EndReason, detail string, err error)
 	Reconcile(ctx context.Context, cfg *pb.Config, live map[string]*pb.LiveRun) (missing []*pb.LiveRun, err error)
@@ -112,7 +114,7 @@ func (s *Server) reconcile(ctx context.Context, cfg *pb.Config, trace string) er
 	if done || cfg.GetMode() != pb.Mode_MODE_JOBS || s.Jobs == nil {
 		return nil
 	}
-	all, err := s.Runs.All(ctx)
+	all, err := s.Runs.All(ctx, trace)
 	if err != nil {
 		return fmt.Errorf("reading live runs: %w", err)
 	}
@@ -215,7 +217,7 @@ func (s *Server) CreatePigeon(ctx context.Context, caller *servicemanager.Caller
 		return nil, status.Errorf(codes.FailedPrecondition, "no pigeons namespace for %s", tenant)
 	}
 
-	all, err := s.Runs.All(ctx)
+	all, err := s.Runs.All(ctx, req.GetTraceId())
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "reading live runs: %v", err)
 	}
@@ -262,7 +264,7 @@ func (s *Server) CreatePigeon(ctx context.Context, caller *servicemanager.Caller
 	}
 
 	runner := s.runner(cfg)
-	pigeonID, err := runner.Start(ctx, cfg, run, kind, req.GetTask())
+	pigeonID, err := runner.Start(ctx, cfg, run, kind, req.GetTask(), req.GetTraceId())
 	if err != nil {
 		_ = s.end(ctx, run, pb.EndReason_END_REASON_FAILED, "start failed", req.GetTraceId())
 		return nil, status.Errorf(codes.Unavailable, "starting the pigeon: %v", err)
@@ -279,7 +281,7 @@ func ticket(r *pb.LiveRun) *pb.PigeonTicket {
 }
 
 func (s *Server) CancelPigeon(ctx context.Context, caller *servicemanager.Caller, req *pb.CancelPigeonRequest) (*pb.CancelPigeonResponse, error) {
-	run, err := s.ownRun(ctx, caller, req.GetRunId())
+	run, err := s.ownRun(ctx, caller, req.GetRunId(), req.GetTraceId())
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +299,7 @@ func (s *Server) CancelPigeon(ctx context.Context, caller *servicemanager.Caller
 }
 
 func (s *Server) GetPigeon(ctx context.Context, caller *servicemanager.Caller, req *pb.GetPigeonRequest) (*pb.PigeonStatus, error) {
-	run, err := s.ownRun(ctx, caller, req.GetRunId())
+	run, err := s.ownRun(ctx, caller, req.GetRunId(), req.GetTraceId())
 	if err != nil {
 		return nil, err
 	}
@@ -308,13 +310,13 @@ func (s *Server) GetPigeon(ctx context.Context, caller *servicemanager.Caller, r
 }
 
 // ownRun is the caller's run, or NotFound: another dog's run does not exist
-// as far as it can tell.
-func (s *Server) ownRun(ctx context.Context, caller *servicemanager.Caller, runID string) (*pb.LiveRun, error) {
+// as far as it can tell. It reads the run under trace.
+func (s *Server) ownRun(ctx context.Context, caller *servicemanager.Caller, runID, trace string) (*pb.LiveRun, error) {
 	dog, _, err := callerIdentity(caller)
 	if err != nil {
 		return nil, err
 	}
-	run, err := s.Runs.Fetch(ctx, runID)
+	run, err := s.Runs.Fetch(ctx, runID, trace)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "reading the run: %v", err)
 	}
@@ -358,7 +360,7 @@ func (s *Server) transition(ctx context.Context, run *pb.LiveRun, state pb.RunSt
 	if err := s.record(ctx, rec); err != nil {
 		return fmt.Errorf("recording PigeonRun %s: %w", rec.GetRecordId(), err)
 	}
-	if err := s.Runs.Put(ctx, run); err != nil {
+	if err := s.Runs.Put(ctx, run, trace); err != nil {
 		return fmt.Errorf("writing live run %s: %w", run.GetRunId(), err)
 	}
 	return nil
@@ -389,7 +391,7 @@ func (s *Server) Tick(ctx context.Context) {
 		return
 	}
 	// trace: unrelated: the periodic tick, caused by no request.
-	all, err := s.Runs.All(ctx)
+	all, err := s.Runs.All(ctx, "")
 	if err != nil {
 		zap.L().Warn("tick: reading live runs", zap.Error(err))
 		return
@@ -446,7 +448,7 @@ func (s *Server) applyPauses(ctx context.Context, cfg *pb.Config, trace string) 
 	if !cfg.GetPaused() && len(cfg.GetPausedTenants()) == 0 {
 		return nil
 	}
-	all, err := s.Runs.All(ctx)
+	all, err := s.Runs.All(ctx, trace)
 	if err != nil {
 		return fmt.Errorf("reading live runs: %w", err)
 	}
@@ -476,7 +478,7 @@ func (s *Server) OnMessage(ctx context.Context, m *pb.PigeonMessage, _ *eb_pb.Re
 	if m.GetDirection() != pb.Direction_DIRECTION_TO_PIGEON {
 		return nil // never answer FROM_* messages, so it cannot loop
 	}
-	run, err := s.Runs.Fetch(ctx, m.GetRunId())
+	run, err := s.Runs.Fetch(ctx, m.GetRunId(), m.GetTraceId())
 	if err != nil {
 		return fmt.Errorf("reading run %s: %w", m.GetRunId(), err)
 	}
@@ -599,7 +601,7 @@ func (s *Server) runner(cfg *pb.Config) Runner {
 // pigeon, so the pigeon's SPIFFE id is the coop's.
 type mockRunner struct{ self string }
 
-func (r mockRunner) Start(context.Context, *pb.Config, *pb.LiveRun, *pb.Kind, []byte) (string, error) {
+func (r mockRunner) Start(context.Context, *pb.Config, *pb.LiveRun, *pb.Kind, []byte, string) (string, error) {
 	return r.self, nil
 }
 func (r mockRunner) Stop(context.Context, *pb.Config, *pb.LiveRun, string) error { return nil }
