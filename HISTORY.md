@@ -28,3 +28,7 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-11-26 looper issue MODE_JOBS: run each tenant's pigeons in its own tenant namespace (tac-<deployment>-<tid>), not one pigeons_namespace (#17)
 - 2026-11-28 looper issue Pinned images behind their lines: relock (tacplus.lock: tacplus 2.6.14 → 2.6.16, and 1 more) (#22)
 - 2026-11-29 looper issue Pinned images behind their lines: relock (tacplus.lock: tacplus 2.6.16 → 2.6.17, and 1 more) (#23)
+- 2026-12-01 looper release v0.1.7 (https://github.com/tacplus-dev/coop/releases/tag/v0.1.7)
+- 2026-12-01 looper release v0.2.0 (https://github.com/tacplus-dev/coop/releases/tag/v0.2.0)
+- 2026-12-01 looper release v0.2.1 (https://github.com/tacplus-dev/coop/releases/tag/v0.2.1)
+- 2026-12-01 looper release v0.2.2 (https://github.com/tacplus-dev/coop/releases/tag/v0.2.2)
