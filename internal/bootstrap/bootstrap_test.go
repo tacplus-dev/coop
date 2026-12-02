@@ -71,3 +71,24 @@ func TestReadRefuses(t *testing.T) {
 		}
 	}
 }
+
+// The coop finds its bootstrap config where its chassis does (tacplus 2.8,
+// tacplus#262): the file a -c/--config argument names, else the fixed path.
+func TestPath(t *testing.T) {
+	const fixed = "/etc/tacplus/bootstrap.yaml"
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"no argument":            {[]string{"coop"}, fixed},
+		"-c":                     {[]string{"coop", "-c", "/cfg/a.yaml"}, "/cfg/a.yaml"},
+		"--config":               {[]string{"coop", "--config", "/cfg/b.yaml"}, "/cfg/b.yaml"},
+		"the first one":          {[]string{"coop", "-c", "/cfg/a.yaml", "--config", "/cfg/b.yaml"}, "/cfg/a.yaml"},
+		"a flag with no value":   {[]string{"coop", "-c"}, fixed},
+		"the program's own name": {[]string{"-c", "x"}, fixed},
+	} {
+		if got := Path(tc.args, fixed); got != tc.want {
+			t.Errorf("%s: Path(%q) = %q, want %q", name, tc.args, got, tc.want)
+		}
+	}
+}

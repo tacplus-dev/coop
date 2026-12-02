@@ -27,6 +27,7 @@ import (
 	sm "github.com/tacplus-dev/coop/tacplus/s2sm"
 	coop_state "github.com/tacplus-dev/coop/tacplus/s2sm/state/services/coop_state"
 	pb "github.com/tacplus-dev/coop/tacplus/types/services/coop"
+	grpcconfig_pb "github.com/tacplus-dev/coop/tacplus/types/sys/grpcconfig"
 )
 
 // tickEvery is how often the coop looks for runs past their deadline or
@@ -129,9 +130,12 @@ func jobRunner(s *sm.ServiceManager) coop.Runner {
 		zap.L().Warn("kubernetes client; MODE_JOBS unavailable", zap.Error(err))
 		return nil
 	}
-	bootstrapConfig, err := bootstrap.Read(os.Getenv("BOOTSTRAP_CONFIG"))
+	// The pigeons get the coop's own bootstrap config, read from where the
+	// chassis read it: -c/--config, else the platform's fixed path (tacplus 2.8
+	// has no BOOTSTRAP_CONFIG, tacplus#262).
+	bootstrapConfig, err := bootstrap.Read(bootstrap.Path(os.Args, grpcconfig_pb.BootstrapConfigPath))
 	if err != nil {
-		zap.L().Warn("reading BOOTSTRAP_CONFIG for pigeons; MODE_JOBS unavailable", zap.Error(err))
+		zap.L().Warn("reading the bootstrap config for pigeons; MODE_JOBS unavailable", zap.Error(err))
 		return nil
 	}
 	// The projected API token volume carries this pod's namespace, which is

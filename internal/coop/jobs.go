@@ -35,6 +35,10 @@ const (
 
 	// pigeonMount is where the Job finds its bootstrap token and config.
 	pigeonMount = "/run/pigeon"
+	// pigeonConfigDir is the platform's fixed bootstrap config directory: a
+	// pigeon on tacplus 2.8 or later reads bootstrap.yaml there, not from
+	// BOOTSTRAP_CONFIG (grpcconfig BootstrapConfigPath, tacplus#262).
+	pigeonConfigDir = "/etc/tacplus"
 	// bootstrapTokenMax is kernel's cap on a workload bootstrap token's life.
 	bootstrapTokenMax = 300 * time.Second
 	// readyGrace is added to a Job's activeDeadlineSeconds past the run's
@@ -55,7 +59,7 @@ type Minter interface {
 type JobRunner struct {
 	Client kubernetes.Interface
 	Mint   Minter
-	// Bootstrap is the coop's own bootstrap config (BOOTSTRAP_CONFIG): the
+	// Bootstrap is the coop's own bootstrap config (bootstrap.Path): the
 	// same cluster, CAs and kernel endpoints a pigeon needs, copied into each
 	// run's Secret.
 	Bootstrap []byte
@@ -160,6 +164,11 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 					Volumes: []corev1.Volume{
 						{Name: "pigeon", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: name, DefaultMode: ptr.To(int32(0o440))}}},
 						{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+						// The same Secret's bootstrap config alone, at the fixed path.
+						{Name: "config", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+							SecretName: name, DefaultMode: ptr.To(int32(0o440)),
+							Items: []corev1.KeyToPath{{Key: "bootstrap.yaml", Path: "bootstrap.yaml"}},
+						}}},
 					},
 					Containers: []corev1.Container{{
 						Name:  "pigeon",
@@ -170,6 +179,7 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 						ImagePullPolicy: corev1.PullAlways,
 						Env: []corev1.EnvVar{
 							{Name: "KERNEL_BOOTSTRAP_TOKEN_FILE", Value: pigeonMount + "/bootstrap.token"},
+							// A pigeon on a tacplus before 2.8 reads its bootstrap config here.
 							{Name: "BOOTSTRAP_CONFIG", Value: pigeonMount + "/bootstrap.yaml"},
 							{Name: "PIGEON_RUN_ID", Value: run.GetRunId()},
 							{Name: "PIGEON_THREAD_ID", Value: run.GetThreadId()},
@@ -184,6 +194,7 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: "pigeon", MountPath: pigeonMount, ReadOnly: true},
 							{Name: "tmp", MountPath: "/tmp"},
+							{Name: "config", MountPath: pigeonConfigDir, ReadOnly: true},
 						},
 						Resources: corev1.ResourceRequirements{Limits: limits, Requests: limits},
 						SecurityContext: &corev1.SecurityContext{
