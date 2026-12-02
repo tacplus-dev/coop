@@ -32,3 +32,6 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-01 looper release v0.2.0 (https://github.com/tacplus-dev/coop/releases/tag/v0.2.0)
 - 2026-12-01 looper release v0.2.1 (https://github.com/tacplus-dev/coop/releases/tag/v0.2.1)
 - 2026-12-01 looper release v0.2.2 (https://github.com/tacplus-dev/coop/releases/tag/v0.2.2)
+- 2026-12-02 looper issue Release image base pinned by digest, not the floating tag (#20)
+- 2026-12-01 looper issue Trace propagation: CreatePigeon, CancelPigeon, GetPigeon, OnMessage and CoopConfig drop the inbound trace_id on every downstream call, and no test asserts it (#7)
+- 2026-12-02 looper release v0.2.3 (https://github.com/tacplus-dev/coop/releases/tag/v0.2.3)
