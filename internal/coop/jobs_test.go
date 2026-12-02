@@ -144,6 +144,23 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 			t.Errorf("env %s = %q, want %q", k, env[k], want)
 		}
 	}
+	// A pigeon on tacplus 2.8 or later reads its bootstrap config from the
+	// platform's fixed path, not BOOTSTRAP_CONFIG (tacplus#262).
+	fixed := false
+	for _, m := range c.VolumeMounts {
+		if m.MountPath != "/etc/tacplus" || !m.ReadOnly {
+			continue
+		}
+		for _, v := range pod.Volumes {
+			if v.Name == m.Name && v.Secret != nil && v.Secret.SecretName == "pigeon-01abc" &&
+				len(v.Secret.Items) == 1 && v.Secret.Items[0].Key == "bootstrap.yaml" && v.Secret.Items[0].Path == "bootstrap.yaml" {
+				fixed = true
+			}
+		}
+	}
+	if !fixed {
+		t.Fatalf("the pigeon's bootstrap config must be at /etc/tacplus/bootstrap.yaml, and only it: %+v %+v", c.VolumeMounts, pod.Volumes)
+	}
 	if c.Resources.Limits.Cpu().String() != "250m" || c.Resources.Limits.Memory().String() != "256Mi" {
 		t.Errorf("limits %v", c.Resources.Limits)
 	}
