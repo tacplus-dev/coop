@@ -10,6 +10,10 @@
 # GitHub release and verified against that release's checksums.txt (the sha256 on
 # each ADD below): a mismatch fails the build. To move it, change the version and
 # both sha256s together (ci/release_test.sh checks the pin).
+#
+# The base is pinned by digest (its multi-platform index), never the floating tag, so a
+# rebuild of the same commit ships the same, scanned base (#20, #21); nightly maintenance
+# moves the digest (tacplus-dev/looper#234). ci/release_test.sh fails on any FROM without one.
 ARG BASE_IMAGE=alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 ARG LAUNCHER_VERSION=v0.1.0
 
