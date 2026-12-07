@@ -135,12 +135,12 @@ check "the probe is the plaintext health port" "$(grep -o -E 'HEALTH_PORT=[0-9]+
 check "the plaintext probe has no CA" "$(grep -c 'HEALTH_CA=' "$dockerfile" || true)" "0"
 
 # The image takes the Alpine fixes its base tag lags (#31): its stage runs apk upgrade, then fails the build
-# below the fixed OpenSSL (CVE-2026-107494, CVE-2026-124709) and busybox (CVE-2026-140044). The RUN script that
-# does it is the last stage's, its lines joined as docker joins them, and it parses (bash -n: bash reads every
-# construct the script's sh uses).
+# below the fixed OpenSSL (CVE-2026-107494, CVE-2026-124709) and busybox (busybox, ssl_client: CVE-2026-140044).
+# The RUN script that does it is the last stage's, its lines joined as docker joins them, and it parses (bash -n:
+# bash reads every construct the script's sh uses).
 stage="$(awk 'toupper($1) == "FROM" { s = "" } { s = s $0 "\n" } END { printf "%s", s }' "$dockerfile")"
 upgrade="$(awk '/^RUN apk upgrade --no-cache / { on = 1 } on { l = $0; more = sub(/\\$/, "", l); printf "%s", l; if (!more) exit }' <<<"$stage" | sed '1s/^RUN //')"
-for want in 'apk add --no-cache' 'libssl3=3.5.10-r0' 'libcrypto3=3.5.10-r0' 'busybox=1.37.0-r32' 'apk version -t' 'exit 1'; do
+for want in 'apk add --no-cache' 'libssl3=3.5.10-r0' 'libcrypto3=3.5.10-r0' 'busybox=1.37.0-r32' 'ssl_client=1.37.0-r32' 'apk version -t' 'exit 1'; do
   check "the last stage's apk upgrade holds '$want'" "$(grep -qF -e "$want" <<<"$upgrade" && echo yes || echo no)" "yes"
 done
 check "the apk upgrade's RUN script parses" "$(bash -n <<<"$upgrade" 2>&1 && echo ok)" "ok"

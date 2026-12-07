@@ -35,11 +35,12 @@ LABEL org.opencontainers.image.title="coop" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="https://github.com/tacplus-dev/coop"
 # The base tag lags Alpine's fixes: 3.24.4's ships OpenSSL 3.5.9-r0 (libssl3, libcrypto3: CVE-2026-107494,
-# CVE-2026-124709) and busybox 1.37.0-r31 (CVE-2026-140044). Upgrade its packages from the 3.24 line, then fail
-# the build below the fixed versions (#31). Alpine keeps no dated snapshot of its index, so what the upgrade
-# installs moves with the index: the floors are what pin. Move the digest once the tag carries them.
+# CVE-2026-124709) and busybox 1.37.0-r31 (busybox, ssl_client: CVE-2026-140044). Upgrade its packages from the
+# 3.24 line, then fail the build below the fixed versions (#31). Alpine keeps no dated snapshot of its index, so
+# what the upgrade installs moves with the index: the floors are what pin. Move the digest once the tag carries
+# them.
 RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && adduser -D -u 65532 app \
- && for floor in libssl3=3.5.10-r0 libcrypto3=3.5.10-r0 busybox=1.37.0-r32; do \
+ && for floor in libssl3=3.5.10-r0 libcrypto3=3.5.10-r0 busybox=1.37.0-r32 ssl_client=1.37.0-r32; do \
       have="$(awk -v p="${floor%%=*}" '/^P:/ { n = substr($0, 3) } /^V:/ && n == p { print substr($0, 3) }' /lib/apk/db/installed)"; \
       [ -n "$have" ] && apk version -t "$have" "${floor#*=}" | grep -qx '[=>]' \
         || { echo "${floor%%=*} ${have:-(not installed)} is older than ${floor#*=} (#31)" >&2; exit 1; }; \
