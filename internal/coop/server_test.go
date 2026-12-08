@@ -39,11 +39,12 @@ func as(spiffe, tenant string) *servicemanager.Caller {
 }
 
 // fakeRuns is RunState in memory; calls is each call made of it, with the
-// trace_id it carried.
+// trace_id it carried. allErr, when set, is the next All's error, once.
 type fakeRuns struct {
-	mu    sync.Mutex
-	runs  map[string]*pb.LiveRun
-	calls []runsCall
+	mu     sync.Mutex
+	runs   map[string]*pb.LiveRun
+	calls  []runsCall
+	allErr error
 }
 
 type runsCall struct{ op, trace string }
@@ -72,6 +73,10 @@ func (f *fakeRuns) All(_ context.Context, trace string) (map[string]*pb.LiveRun,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, runsCall{"all", trace})
+	if err := f.allErr; err != nil {
+		f.allErr = nil
+		return nil, err
+	}
 	out := map[string]*pb.LiveRun{}
 	for k, v := range f.runs {
 		out[k] = proto.Clone(v).(*pb.LiveRun)
@@ -610,6 +615,10 @@ type traceRunner struct {
 	missing   []*pb.LiveRun
 	starts    []string
 	stops     []string
+	// reconciles counts Reconcile's calls; reconcileErr, when set, is the
+	// next one's error, once.
+	reconciles   int
+	reconcileErr error
 }
 
 func (r *traceRunner) Start(_ context.Context, _ *pb.Config, _ *pb.LiveRun, _ *pb.Kind, _ []byte, trace string) (string, error) {
@@ -624,6 +633,11 @@ func (r *traceRunner) Stop(_ context.Context, _ *pb.Config, _ *pb.LiveRun, trace
 	return nil
 }
 func (r *traceRunner) Reconcile(context.Context, *pb.Config, map[string]*pb.LiveRun) ([]*pb.LiveRun, error) {
+	r.reconciles++
+	if err := r.reconcileErr; err != nil {
+		r.reconcileErr = nil
+		return nil, err
+	}
 	return r.missing, nil
 }
 
@@ -872,4 +886,90 @@ func TestTickCarriesNoTraceID(t *testing.T) {
 	h.wantTrace(t, "", m, rec, 1, 1)
 	h.wantRuns(t, "", c, "all", "put")
 	wantStops(t, runner, "")
+}
+
+// A reconcile that fails, reading the live runs or in the runner, is the
+// config delivery's error and stays due: the next delivery reconciles (#34).
+func TestReconcileRetriesAfterTransientFailure(t *testing.T) {
+	lost := liveRun("01lost", pb.RunState_RUN_STATE_RUNNING)
+	runner := &traceRunner{missing: []*pb.LiveRun{lost}}
+	h := newBareHarness()
+	h.s.Jobs = runner
+	if err := h.runs.Put(context.Background(), lost, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	h.runs.allErr = errors.New("temporary state outage")
+	if err := h.s.CoopConfig(jobsCfg()); err == nil || !strings.Contains(err.Error(), "temporary state outage") {
+		t.Fatalf("a failed read of the live runs must fail the delivery: %v", err)
+	}
+	runner.reconcileErr = errors.New("kubernetes unavailable")
+	if err := h.s.CoopConfig(jobsCfg()); err == nil || !strings.Contains(err.Error(), "kubernetes unavailable") {
+		t.Fatalf("a failed runner reconcile must fail the delivery: %v", err)
+	}
+	if runner.reconciles != 1 || len(h.msgs) != 0 {
+		t.Fatalf("after two failures: %d reconciles, %d messages", runner.reconciles, len(h.msgs))
+	}
+
+	if err := h.s.CoopConfig(jobsCfg()); err != nil {
+		t.Fatal(err)
+	}
+	if runner.reconciles != 2 {
+		t.Fatalf("reconcile called %d times after retry; want 2", runner.reconciles)
+	}
+	if got, _ := h.runs.Fetch(context.Background(), "01lost", ""); got.GetState() != pb.RunState_RUN_STATE_ENDED ||
+		got.GetEndReason() != pb.EndReason_END_REASON_FAILED {
+		t.Fatalf("the run with no pigeon after the retry: %v", got)
+	}
+
+	// Succeeded once, it is not repeated.
+	if err := h.s.CoopConfig(jobsCfg()); err != nil {
+		t.Fatal(err)
+	}
+	if runner.reconciles != 2 {
+		t.Fatalf("a successful reconcile was repeated: %d", runner.reconciles)
+	}
+}
+
+// A config that is not MODE_JOBS reconciles nothing and leaves the reconcile
+// due for the first MODE_JOBS one (#34).
+func TestReconcileWaitsForJobsMode(t *testing.T) {
+	runner := &traceRunner{}
+	h := newBareHarness()
+	h.s.Jobs = runner
+	if err := h.s.CoopConfig(mockCfg()); err != nil {
+		t.Fatal(err)
+	}
+	if runner.reconciles != 0 {
+		t.Fatalf("a MOCK config reconciled: %d", runner.reconciles)
+	}
+	for range 2 {
+		if err := h.s.CoopConfig(jobsCfg()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runner.reconciles != 1 {
+		t.Fatalf("MOCK then two MODE_JOBS configs reconciled %d times; want 1", runner.reconciles)
+	}
+}
+
+// Config deliveries at once reconcile once, never side by side (#34).
+func TestReconcileIsSerialized(t *testing.T) {
+	runner := &traceRunner{}
+	h := newBareHarness()
+	h.s.Jobs = runner
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := h.s.CoopConfig(jobsCfg()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if runner.reconciles != 1 {
+		t.Fatalf("concurrent configs reconciled %d times; want 1", runner.reconciles)
+	}
 }

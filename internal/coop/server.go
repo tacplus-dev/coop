@@ -75,8 +75,12 @@ type Server struct {
 	cfg *pb.Config
 	// seqs is the next FROM_COOP seq per run, this instance's.
 	seqs map[string]int64
-	// reconciled: the runner has been reconciled against live runs once.
-	reconciled bool
+	// reconciling serializes reconcile, so a retry never runs beside
+	// another; it is taken before mu, never under it. reconciled (under
+	// reconciling): the runner has been reconciled against live runs once,
+	// successfully, in MODE_JOBS.
+	reconciling sync.Mutex
+	reconciled  bool
 }
 
 var _ sm.Handler = (*Server)(nil)
@@ -104,14 +108,14 @@ func (s *Server) CoopConfig(cfg *pb.Config) error {
 	return s.applyPauses(ctx, cfg, cfg.GetTraceId())
 }
 
-// reconcile, once, on the first config: the runner drops what has no live
-// run, and every live run with no pigeon ends FAILED (A30 §3.3, coop restart).
+// reconcile, once, on the first config in MODE_JOBS: the runner drops what
+// has no live run, and every live run with no pigeon ends FAILED (A30 §3.3,
+// coop restart). Until it has succeeded, every config delivery in MODE_JOBS
+// tries again; its error is the delivery's (#34).
 func (s *Server) reconcile(ctx context.Context, cfg *pb.Config, trace string) error {
-	s.mu.Lock()
-	done := s.reconciled
-	s.reconciled = true
-	s.mu.Unlock()
-	if done || cfg.GetMode() != pb.Mode_MODE_JOBS || s.Jobs == nil {
+	s.reconciling.Lock()
+	defer s.reconciling.Unlock()
+	if s.reconciled || cfg.GetMode() != pb.Mode_MODE_JOBS || s.Jobs == nil {
 		return nil
 	}
 	all, err := s.Runs.All(ctx, trace)
@@ -128,6 +132,7 @@ func (s *Server) reconcile(ctx context.Context, cfg *pb.Config, trace string) er
 			return err
 		}
 	}
+	s.reconciled = true
 	return nil
 }
 
