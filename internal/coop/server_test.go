@@ -445,6 +445,123 @@ func TestTickLeavesARequestedRunAlone(t *testing.T) {
 	}
 }
 
+const pigeonAcme = dogAcme + "/workloads/pigeon-01job"
+
+// startingJob is a MODE_JOBS run whose Job is up, waiting on its pigeon's Ready.
+func startingJob(t *testing.T, h *harness) *pb.LiveRun {
+	t.Helper()
+	run := &pb.LiveRun{RunId: "01job", ThreadId: "01job", TenantNamespace: acme, CallerSpiffeId: dogAcme, PigeonSpiffeId: pigeonAcme,
+		Kind: "echo.ping", State: pb.RunState_RUN_STATE_STARTING, CreatedMs: h.now.UnixMilli(), DeadlineMs: h.now.Add(time.Hour).UnixMilli()}
+	if err := h.runs.Put(context.Background(), run, ""); err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+
+// fromPigeon is body, sent on runID's thread by sender.
+func fromPigeon(t *testing.T, runID, sender string, body *pigeon_pb.FromPigeon) *pb.PigeonMessage {
+	t.Helper()
+	raw, err := proto.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &pb.PigeonMessage{RunId: runID, ThreadId: runID, Direction: pb.Direction_DIRECTION_FROM_PIGEON, Kind: "echo.ping",
+		SpiffeId: sender, TenantNamespace: acme, Body: raw}
+}
+
+var ready = &pigeon_pb.FromPigeon{Body: &pigeon_pb.FromPigeon_Ready{Ready: &pigeon_pb.Ready{}}}
+
+// A Job pigeon's Ready moves its run to RUNNING, so the ready timeout no
+// longer ends it (#32).
+func TestJobReadyTransitionsToRunning(t *testing.T) {
+	ctx := context.Background()
+	h := jobsHarness(t, &traceRunner{}, mockCfg())
+	startingJob(t, h)
+
+	m := fromPigeon(t, "01job", pigeonAcme, ready)
+	m.TraceId = "trace-ready"
+	if err := h.s.OnMessage(ctx, m, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := h.runs.Fetch(ctx, "01job", "")
+	if got.GetState() != pb.RunState_RUN_STATE_RUNNING {
+		t.Fatalf("ready pigeon remains %s; want RUNNING", got.GetState())
+	}
+	if len(h.records) != 1 || h.records[0].GetState() != pb.RunState_RUN_STATE_RUNNING || h.records[0].GetTraceId() != "trace-ready" {
+		t.Fatalf("want one RUNNING record under trace-ready, got %v", h.records)
+	}
+	if len(h.msgs) != 0 {
+		t.Fatalf("a pigeon's message is never answered: %v", h.msgs)
+	}
+
+	// Past ready_timeout_ms (60s), the run is still RUNNING; a second Ready changes nothing.
+	h.now = h.now.Add(61 * time.Second)
+	h.s.Tick(ctx)
+	if err := h.s.OnMessage(ctx, fromPigeon(t, "01job", pigeonAcme, ready), nil); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = h.runs.Fetch(ctx, "01job", "")
+	if got.GetState() != pb.RunState_RUN_STATE_RUNNING || len(h.records) != 1 {
+		t.Fatalf("ready run after the ready timeout: %v, %d records", got, len(h.records))
+	}
+}
+
+// Only the run's own pigeon can ready it: a Ready from anyone else, for an
+// unknown run, unparseable, or for an ended run changes nothing; in MOCK mode
+// the coop's own Ready is mockPigeon's to record.
+func TestReadyFromAnotherIdentityChangesNothing(t *testing.T) {
+	ctx := context.Background()
+	h := jobsHarness(t, &traceRunner{}, mockCfg())
+	startingJob(t, h)
+	for name, m := range map[string]*pb.PigeonMessage{
+		"the caller":         fromPigeon(t, "01job", dogAcme, ready),
+		"another pigeon":     fromPigeon(t, "01job", dogAcme+"/workloads/pigeon-01other", ready),
+		"no identity":        fromPigeon(t, "01job", "", ready),
+		"the coop":           fromPigeon(t, "01job", coopID, ready),
+		"an unknown run":     fromPigeon(t, "01nope", pigeonAcme, ready),
+		"an unparsable body": {RunId: "01job", Direction: pb.Direction_DIRECTION_FROM_PIGEON, SpiffeId: pigeonAcme, Body: []byte{0xff}},
+		"an empty body":      fromPigeon(t, "01job", pigeonAcme, &pigeon_pb.FromPigeon{}),
+	} {
+		if err := h.s.OnMessage(ctx, m, nil); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got, _ := h.runs.Fetch(ctx, "01job", "")
+		if got.GetState() != pb.RunState_RUN_STATE_STARTING || len(h.records) != 0 || len(h.msgs) != 0 {
+			t.Fatalf("a Ready from %s changed the run: %v, %d records, %d messages", name, got, len(h.records), len(h.msgs))
+		}
+		if nope, _ := h.runs.Fetch(ctx, "01nope", ""); nope != nil {
+			t.Fatalf("a Ready from %s created a run: %v", name, nope)
+		}
+	}
+
+	// An ended run stays ended.
+	run, _ := h.runs.Fetch(ctx, "01job", "")
+	run.State = pb.RunState_RUN_STATE_ENDED
+	if err := h.runs.Put(ctx, run, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.s.OnMessage(ctx, fromPigeon(t, "01job", pigeonAcme, ready), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.runs.Fetch(ctx, "01job", ""); got.GetState() != pb.RunState_RUN_STATE_ENDED || len(h.records) != 0 {
+		t.Fatalf("a Ready revived an ended run: %v", got)
+	}
+
+	// MOCK: the run's pigeon is the coop, and only a task moves it.
+	h = newHarness(t, mockCfg())
+	tk, err := h.s.CreatePigeon(ctx, as(dogAcme, acme), h.request("echo.ping"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := len(h.records)
+	if err := h.s.OnMessage(ctx, fromPigeon(t, tk.GetRunId(), coopID, ready), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.runs.Fetch(ctx, tk.GetRunId(), ""); got.GetState() != pb.RunState_RUN_STATE_STARTING || len(h.records) != rec {
+		t.Fatalf("MOCK: the coop's own Ready moved the run: %v", got)
+	}
+}
+
 func TestPauseKillsLiveRuns(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t, mockCfg())

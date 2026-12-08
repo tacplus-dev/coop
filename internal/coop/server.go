@@ -472,9 +472,13 @@ func (s *Server) applyPauses(ctx context.Context, cfg *pb.Config, trace string) 
 // ---------------------------------------------------------------- the topic
 
 // OnMessage is the coop's subscription to its own topic: it answers for
-// pigeons that are gone, and in MOCK mode it is the pigeon. What it says
-// carries the message's trace_id.
+// pigeons that are gone, marks a run RUNNING when its own pigeon first speaks,
+// and in MOCK mode it is the pigeon. What it says carries the message's
+// trace_id.
 func (s *Server) OnMessage(ctx context.Context, m *pb.PigeonMessage, _ *eb_pb.RecordMeta) error {
+	if m.GetDirection() == pb.Direction_DIRECTION_FROM_PIGEON {
+		return s.pigeonSpoke(ctx, m)
+	}
 	if m.GetDirection() != pb.Direction_DIRECTION_TO_PIGEON {
 		return nil // never answer FROM_* messages, so it cannot loop
 	}
@@ -499,6 +503,43 @@ func (s *Server) OnMessage(ctx context.Context, m *pb.PigeonMessage, _ *eb_pb.Re
 		return s.mockPigeon(ctx, run, m, kindNamed(cfg, run.GetKind()))
 	}
 	return nil
+}
+
+// pigeonSpoke moves a STARTING run to RUNNING on the first message its own
+// pigeon sends (Ready, or any later body, which a pigeon only sends once it is
+// up), so Tick's ready timeout no longer applies. The sender is the identity
+// eventbus stamped from the publish token, and it must be the pigeon SPIFFE id
+// the run recorded: a pigeon cannot ready another's run. Anything else, a run
+// in another state included, changes nothing, and it never answers, so it
+// cannot loop. In MOCK mode the coop is the pigeon and mockPigeon records the
+// transition itself.
+func (s *Server) pigeonSpoke(ctx context.Context, m *pb.PigeonMessage) error {
+	if cfg := s.config(); cfg == nil || cfg.GetMode() == pb.Mode_MODE_MOCK {
+		return nil
+	}
+	run, err := s.Runs.Fetch(ctx, m.GetRunId(), m.GetTraceId())
+	if err != nil {
+		return fmt.Errorf("reading run %s: %w", m.GetRunId(), err)
+	}
+	if run == nil || run.GetState() != pb.RunState_RUN_STATE_STARTING {
+		return nil
+	}
+	if run.GetPigeonSpiffeId() == "" || m.GetSpiffeId() != run.GetPigeonSpiffeId() {
+		zap.L().Warn("dropping a pigeon message from a sender that is not the run's pigeon",
+			zap.String("run", run.GetRunId()), zap.String("sender", m.GetSpiffeId()))
+		return nil
+	}
+	var from pigeon_pb.FromPigeon
+	if err := proto.Unmarshal(m.GetBody(), &from); err != nil || from.GetBody() == nil {
+		return nil
+	}
+	return s.running(ctx, run, m.GetTraceId())
+}
+
+// running records a STARTING run's pigeon as ready, under trace: a Job
+// pigeon's first message (pigeonSpoke) or the mock pigeon's Ready.
+func (s *Server) running(ctx context.Context, run *pb.LiveRun, trace string) error {
+	return s.transition(ctx, run, pb.RunState_RUN_STATE_RUNNING, pb.EndReason_END_REASON_UNSPECIFIED, nil, trace)
 }
 
 func goneDetail(reason pb.EndReason) string {
@@ -567,7 +608,7 @@ func (s *Server) mockPigeon(ctx context.Context, run *pb.LiveRun, m *pb.PigeonMe
 		if err := s.say(ctx, run, pb.Direction_DIRECTION_FROM_PIGEON, &pigeon_pb.FromPigeon{Body: &pigeon_pb.FromPigeon_Ready{Ready: &pigeon_pb.Ready{}}}, nil, m.GetTraceId()); err != nil {
 			return err
 		}
-		if err := s.transition(ctx, run, pb.RunState_RUN_STATE_RUNNING, pb.EndReason_END_REASON_UNSPECIFIED, nil, m.GetTraceId()); err != nil {
+		if err := s.running(ctx, run, m.GetTraceId()); err != nil {
 			return err
 		}
 	}
