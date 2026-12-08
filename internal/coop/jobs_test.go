@@ -6,6 +6,7 @@ package coop
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -13,12 +14,14 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"gopkg.in/yaml.v3"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -92,8 +95,13 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(secret.Data["bootstrap.yaml"]) != "endpoints: []\n" || string(secret.Data["bootstrap.token"]) != "hdr.payload.sig" {
+	if string(secret.Data["bootstrap.token"]) != "hdr.payload.sig" {
 		t.Fatalf("secret data %v", secret.Data)
+	}
+	if got := bootstrapFields(t, secret.Data["bootstrap.yaml"]); !reflect.DeepEqual(got, map[string]any{
+		"endpoints": []any{}, "advertise_host": "pigeon-01abc.pigeons.schematic-pigeons.svc.cluster.local",
+	}) {
+		t.Fatalf("secret bootstrap.yaml %v", got)
 	}
 	if len(secret.OwnerReferences) != 1 || secret.OwnerReferences[0].Kind != "Job" || secret.OwnerReferences[0].Name != "pigeon-01abc" {
 		t.Fatalf("secret is not owned by its job: %v", secret.OwnerReferences)
@@ -114,14 +122,12 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
 		t.Fatal("a pigeon must hold no Kubernetes identity")
 	}
-	advertise := false
+	// The advertised host is the bootstrap's advertise_host
+	// (TestJobRunnerPigeonAdvertisesItsHost), never the environment.
 	for _, e := range c.Env {
-		if e.Name == "SERVICE_ADVERTISE_HOST" && e.ValueFrom != nil && e.ValueFrom.FieldRef != nil && e.ValueFrom.FieldRef.FieldPath == "status.podIP" {
-			advertise = true
+		if e.Name == "SERVICE_ADVERTISE_HOST" {
+			t.Fatalf("the pigeon's env carries SERVICE_ADVERTISE_HOST: %+v", e)
 		}
-	}
-	if !advertise {
-		t.Fatal("the pigeon must advertise its pod IP as its health endpoint host")
 	}
 	if pod.DNSConfig == nil || len(pod.DNSConfig.Searches) != 1 || pod.DNSConfig.Searches[0] != "schematic.svc.cluster.local" {
 		t.Fatalf("the fleet's bare service names must resolve from the pigeons namespace: %v", pod.DNSConfig)
@@ -502,5 +508,142 @@ func TestSharedCoopCreatesEachRunInItsTenantNamespace(t *testing.T) {
 	wantCode(t, err, codes.FailedPrecondition, "no pigeons namespace for /tenants/initech")
 	if len(h.runs.runs) != before || len(mint.minted) != 2 {
 		t.Fatalf("a refused tenant left a run (%d, was %d) or a mint (%d)", len(h.runs.runs), before, len(mint.minted))
+	}
+}
+
+// bootstrapFields is a bootstrap config's top-level keys, decoded.
+func bootstrapFields(t *testing.T, data []byte) map[string]any {
+	t.Helper()
+	var fields map[string]any
+	if err := yaml.Unmarshal(data, &fields); err != nil {
+		t.Fatalf("bootstrap.yaml is not YAML: %v\n%s", err, data)
+	}
+	return fields
+}
+
+// coopBootstrap is a bootstrap as the operator renders the coop's
+// (tacplus-dev/operator#87): its own advertise_host among the keys a pigeon
+// shares with it.
+const coopBootstrap = `advertise_host: coop0.tac-seatrials.svc.cluster.local
+spiffe_trust_domain: local.dev
+listen_address:
+  host: 0.0.0.0
+  port: 8443
+kernel_endpoints:
+  - host: kernel-0.kernel
+    port: 8443
+trusted_cas:
+  - |
+    -----BEGIN CERTIFICATE-----
+    MIIB
+    -----END CERTIFICATE-----
+max_request_size: 10485760
+logger:
+  format: format-json
+  level: level-debug
+  output_paths: [stdout]
+`
+
+// A pigeon advertises <hostname>.pigeons.<ns>.svc.cluster.local, through its
+// bootstrap's advertise_host (tacplus#1061: no chassis reads
+// SERVICE_ADVERTISE_HOST any more), and the pod has that name: its hostname
+// under the namespace's headless pigeons Service, which the operator renders.
+func TestJobRunnerPigeonAdvertisesItsHost(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewClientset()
+	mint := &fakeMint{}
+	r := &JobRunner{Client: client, Mint: mint, Bootstrap: []byte(coopBootstrap), FleetNamespace: "tac-seatrials", Now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
+	cfg := twoTenantCfg()
+	base := bootstrapFields(t, []byte(coopBootstrap))
+
+	runs := []*pb.LiveRun{
+		liveRun("01aaa", pb.RunState_RUN_STATE_REQUESTED),
+		liveRun("01bbb", pb.RunState_RUN_STATE_REQUESTED),
+		globexRun("01ccc", pb.RunState_RUN_STATE_REQUESTED),
+	}
+	hosts := map[string]bool{}
+	for _, run := range runs {
+		if _, err := r.Start(ctx, cfg, run, cfg.Kinds[0], nil, ""); err != nil {
+			t.Fatalf("run %s: %v", run.GetRunId(), err)
+		}
+		ns, name := run.GetJobNamespace(), "pigeon-"+run.GetRunId()
+		job, err := client.BatchV1().Jobs(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pod := job.Spec.Template.Spec
+		if pod.Hostname != name || pod.Subdomain != "pigeons" {
+			t.Errorf("run %s: pod hostname %q subdomain %q, want %q under pigeons", run.GetRunId(), pod.Hostname, pod.Subdomain, name)
+		}
+		if pod.SetHostnameAsFQDN != nil && *pod.SetHostnameAsFQDN {
+			t.Errorf("run %s: setHostnameAsFQDN makes the hostname too long for one", run.GetRunId())
+		}
+		if job.Spec.Template.Labels["coop.tacplus.dev/pigeon"] != "true" {
+			t.Errorf("run %s: the pigeons Service selects no pod of it: %v", run.GetRunId(), job.Spec.Template.Labels)
+		}
+		for _, e := range pod.Containers[0].Env {
+			if e.Name == "SERVICE_ADVERTISE_HOST" {
+				t.Errorf("run %s: env carries SERVICE_ADVERTISE_HOST: %+v", run.GetRunId(), e)
+			}
+		}
+		secret, err := client.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := bootstrapFields(t, secret.Data["bootstrap.yaml"])
+		want := pod.Hostname + ".pigeons." + ns + ".svc.cluster.local"
+		if got["advertise_host"] != want {
+			t.Errorf("run %s: advertise_host %v, want %q", run.GetRunId(), got["advertise_host"], want)
+		}
+		hosts[want] = true
+		// Every other key is the coop's own, as it was.
+		for k, v := range base {
+			if k != "advertise_host" && !reflect.DeepEqual(got[k], v) {
+				t.Errorf("run %s: bootstrap key %s = %v, want the coop's %v", run.GetRunId(), k, got[k], v)
+			}
+		}
+		if len(got) != len(base) {
+			t.Errorf("run %s: bootstrap keys %v, want the coop's %v", run.GetRunId(), got, base)
+		}
+	}
+	if len(hosts) != len(runs) {
+		t.Errorf("two pigeons advertise one host: %v", hosts)
+	}
+
+	// The operator renders the pigeons Service (coop#25 option B): the coop
+	// makes no Service call at all, and so needs no RBAC on Services.
+	for _, a := range client.Actions() {
+		if a.GetResource().Resource == "services" {
+			t.Errorf("the coop called %s on services in %s: the operator renders the pigeons Service", a.GetVerb(), a.GetNamespace())
+		}
+	}
+}
+
+// A pod's hostname is a DNS-1123 label of at most 63 chars, unique per run,
+// for a run id as the coop makes it and for one far longer.
+func TestJobRunnerPigeonHostnameIsALabel(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewClientset()
+	r := &JobRunner{Client: client, Mint: &fakeMint{}, FleetNamespace: "tac-seatrials", Now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
+	cfg := twoTenantCfg()
+	long := strings.Repeat("z", 200)
+	seen := map[string]string{}
+	for _, id := range []string{NewRunID(), strings.Repeat("7", 26), long, long + "y", "01ABC_def"} {
+		run := liveRun(id, pb.RunState_RUN_STATE_REQUESTED)
+		if _, err := r.Start(ctx, cfg, run, cfg.Kinds[0], nil, ""); err != nil {
+			t.Fatal(err)
+		}
+		job, err := client.BatchV1().Jobs(run.GetJobNamespace()).Get(ctx, "pigeon-"+id, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := job.Spec.Template.Spec.Hostname
+		if errs := validation.IsDNS1123Label(h); len(errs) != 0 || len(h) > 63 {
+			t.Errorf("run id %.30s...: hostname %q is not a label: %v", id, h, errs)
+		}
+		if other, dup := seen[h]; dup {
+			t.Errorf("runs %.30s and %.30s share hostname %q", other, id, h)
+		}
+		seen[h] = id
 	}
 }

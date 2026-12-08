@@ -5,17 +5,21 @@ package coop
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"gopkg.in/yaml.v3"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 
@@ -32,6 +36,13 @@ const (
 	labelRun         = "coop.tacplus.dev/run"
 	labelKind        = "coop.tacplus.dev/kind"
 	annotationTenant = "coop.tacplus.dev/tenant"
+	// labelPigeon is on every pigeon pod: the pigeons Service selects by it.
+	labelPigeon = "coop.tacplus.dev/pigeon"
+
+	// pigeonsService is the headless Service, one per pigeons namespace, that
+	// gives each pigeon pod a DNS name: <hostname>.pigeons.<ns>.svc.cluster.local
+	// (the pod's hostname and subdomain). The coop does not create it.
+	pigeonsService = "pigeons"
 
 	// pigeonMount is where the Job finds its bootstrap token and config.
 	pigeonMount = "/run/pigeon"
@@ -80,6 +91,39 @@ func (r *JobRunner) now() time.Time {
 
 func jobName(run *pb.LiveRun) string { return "pigeon-" + run.GetRunId() }
 
+// pigeonHostname is the pod's hostname: its Job's name, which a run id (26
+// chars of [0-9a-z]) keeps a DNS-1123 label. A run id that would not is
+// hashed, so the hostname is still a label of its own (≤ 63 chars).
+func pigeonHostname(run *pb.LiveRun) string {
+	if name := jobName(run); len(validation.IsDNS1123Label(name)) == 0 {
+		return name
+	}
+	sum := sha256.Sum256([]byte(run.GetRunId()))
+	return "pigeon-" + hex.EncodeToString(sum[:16])
+}
+
+// pigeonAdvertiseHost is the FQDN the pigeon's pod resolves at, from any
+// namespace: its hostname under the namespace's pigeons Service.
+func pigeonAdvertiseHost(run *pb.LiveRun, ns string) string {
+	return pigeonHostname(run) + "." + pigeonsService + "." + ns + ".svc.cluster.local"
+}
+
+// pigeonBootstrap is the coop's own bootstrap config with advertise_host set
+// to the pigeon's (tacplus#1061: the chassis advertises its health endpoint
+// at advertise_host and reads no environment variable for it). Every other
+// key is the coop's; the coop's own advertise_host is replaced.
+func pigeonBootstrap(base []byte, advertiseHost string) ([]byte, error) {
+	var fields map[string]any
+	if err := yaml.Unmarshal(base, &fields); err != nil {
+		return nil, fmt.Errorf("reading the coop's bootstrap config: %w", err)
+	}
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	fields["advertise_host"] = advertiseHost
+	return yaml.Marshal(fields)
+}
+
 // PigeonsNamespace is where a new run for tenant goes: its pigeons_namespaces
 // entry, or, while that map is empty (the one-namespace layout),
 // pigeons_namespace. Empty when the config names none for tenant.
@@ -119,6 +163,11 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 	if err != nil {
 		return "", err
 	}
+	hostname := pigeonHostname(run)
+	config, err := pigeonBootstrap(r.Bootstrap, pigeonAdvertiseHost(run, ns))
+	if err != nil {
+		return "", err
+	}
 	now := r.now()
 	exp := now.Add(bootstrapTokenMax)
 	if deadline := time.UnixMilli(run.GetDeadlineMs()); deadline.Before(exp) {
@@ -141,6 +190,7 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 
 	name := jobName(run)
 	labels := map[string]string{labelRun: run.GetRunId(), labelKind: run.GetKind()}
+	podLabels := map[string]string{labelRun: run.GetRunId(), labelKind: run.GetKind(), labelPigeon: "true"}
 	annotations := map[string]string{annotationTenant: run.GetTenantNamespace()}
 	activeDeadline := int64(time.UnixMilli(run.GetDeadlineMs()).Sub(now)/time.Second) + int64(readyGrace/time.Second)
 	job := &batchv1.Job{
@@ -150,8 +200,15 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 			ActiveDeadlineSeconds:   ptr.To(activeDeadline),
 			TTLSecondsAfterFinished: ptr.To(int32(60)),
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations},
+				ObjectMeta: metav1.ObjectMeta{Labels: podLabels, Annotations: annotations},
 				Spec: corev1.PodSpec{
+					// The name its bootstrap's advertise_host gives: not
+					// setHostnameAsFQDN, which made the hostname too long. The
+					// operator renders the pigeons Service with the pigeons
+					// namespace (tacplus-dev/operator renders coop's pigeons
+					// RBAC there, coop#25 option B); the coop creates none.
+					Hostname:                     hostname,
+					Subdomain:                    pigeonsService,
 					RestartPolicy:                corev1.RestartPolicyNever,
 					AutomountServiceAccountToken: ptr.To(false),
 					DNSConfig:                    &corev1.PodDNSConfig{Searches: []string{r.FleetNamespace + ".svc.cluster.local"}},
@@ -186,10 +243,9 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 							{Name: "PIGEON_TENANT", Value: run.GetTenantNamespace()},
 							{Name: "PIGEON_KIND", Value: run.GetKind()},
 							{Name: "PIGEON_CALLER", Value: run.GetCallerSpiffeId()},
-							// The chassis advertises its health endpoint by hostname,
-							// which a Job's pod does not have as an address; the pod IP
-							// is what kernel accepts (SERVICE_ADVERTISE_HOST, tacplus).
-							{Name: "SERVICE_ADVERTISE_HOST", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"}}},
+							// No SERVICE_ADVERTISE_HOST: the chassis reads its health
+							// endpoint's host from the bootstrap's advertise_host
+							// (tacplus#1061), which pigeonBootstrap sets.
 						},
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: "pigeon", MountPath: pigeonMount, ReadOnly: true},
@@ -223,7 +279,7 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
 			"bootstrap.token": []byte(bootstrap.GetBase64()),
-			"bootstrap.yaml":  r.Bootstrap,
+			"bootstrap.yaml":  config,
 		},
 	}
 	// trace: unrelated: the Kubernetes API carries no trace_id.

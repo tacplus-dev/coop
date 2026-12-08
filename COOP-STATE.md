@@ -145,9 +145,19 @@ Learned from the first real pigeons on seatrials (2026-10-25, in order):
 - The chassis advertises os.Hostname() as its health endpoint and kernel
   requires an IP or FQDN; a Job pod's name is neither, and an FQDN hostname
   (hostname + subdomain + setHostnameAsFQDN) came out longer than a hostname
-  may be. tacplus's Go service manager now honours SERVICE_ADVERTISE_HOST
-  when listening on a wildcard; the Job sets it from status.podIP.
-  (Go only; Java/Rust get the same variable when they host workloads.)
+  may be. The Job then set SERVICE_ADVERTISE_HOST from status.podIP, until
+  tacplus#1061 (on coop's pin, tacplus main 5e7e5901): no chassis reads that
+  variable any more; it advertises its bootstrap's `advertise_host`, else a
+  non-wildcard listen_address host, else os.Hostname(). Since #25 each Job's
+  pod has `hostname: pigeon-<run>` (a label, hashed if a run id would not
+  make one) and `subdomain: pigeons`, a headless Service (clusterIP None,
+  publishNotReadyAddresses, selecting `coop.tacplus.dev/pigeon: "true"`)
+  the operator renders in each pigeons namespace beside the coop's Role
+  (#25 option B; the coop creates no Service); the Job's
+  bootstrap.yaml is the coop's with `advertise_host:
+  pigeon-<run>.pigeons.<ns>.svc.cluster.local` set (merged as YAML; the
+  coop's own advertise_host is replaced). setHostnameAsFQDN stays unset, so
+  the hostname stays short. Not yet run on a cluster.
 - With that, the pigeon reaches SERVING. Its eventbus publish and
   subscribe then failed with "bootstrap response missing refresh_token": a
   workload's first exchange turns the one-shot bootstrap token into a

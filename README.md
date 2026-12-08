@@ -65,6 +65,14 @@ Run ids are ULIDs; the thread id is the run id.
   pigeons in, and one it may not list is skipped, its runs left alone. In each, the coop needs
   `jobs` create, get, list and delete and `secrets` create and delete.
 
+  Each pigeon advertises its health endpoint at `pigeon-<run>.pigeons.<ns>.svc.cluster.local` (#25,
+  tacplus#1061): the Job's pod has that `hostname` and `subdomain: pigeons`, a headless Service
+  (`clusterIP: None`, `publishNotReadyAddresses`, selecting the label `coop.tacplus.dev/pigeon`) the
+  operator renders in each pigeons namespace beside the coop's Role (the coop creates no Service, #25
+  option B); and the run's `bootstrap.yaml`
+  is the coop's own with `advertise_host` set to that name (every other key kept). No
+  `SERVICE_ADVERTISE_HOST`: no chassis reads it.
+
 A periodic tick ends runs past `deadline_ms` (`DEADLINE`) and runs that did not report `Ready`
 within `ready_timeout_ms` (`FAILED`). Setting `paused` or `paused_tenants` kills the live runs
 it covers.
