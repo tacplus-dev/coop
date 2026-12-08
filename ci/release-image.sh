@@ -7,9 +7,10 @@
 #
 # Usage:  ci/release-image.sh SRC BINS LAUNCHERS VERSION REVISION [TAG...]
 #
-# The Dockerfile takes its binaries from beside it, as the fleet's image pipeline puts them there: for each
-# platform in PLATFORMS (default arm64) this stages a build context with SRC's Dockerfile, BINS/<arch>/coop as
-# bin/coop and LAUNCHERS/launcher-linux-<arch>, and builds it labelled with VERSION and REVISION (the commit).
+# The Dockerfile takes coop's binary from beside it, as the gates and the fleet's image pipeline put it there:
+# for each platform in PLATFORMS (default arm64) this stages a build context with SRC's Dockerfile, BINS/<arch>/coop
+# as bin/coop-linux-<arch> (bin/coop too, for a tag whose Dockerfile still COPYs that) and
+# LAUNCHERS/launcher-linux-<arch>, and builds it labelled with VERSION and REVISION (the commit).
 # With TAGs, each platform's image is pushed by digest and $IMAGE:<TAG> (each TAG) is pointed at all of them.
 # Without, nothing is pushed: the dry run. Tested by ci/release_test.sh.
 set -euo pipefail
@@ -28,7 +29,8 @@ for arch in ${PLATFORMS:-arm64}; do
   rm -rf "$ctx"
   mkdir -p "$ctx/bin"
   cp "$src/Dockerfile" "$ctx/"
-  cp "$bins/$arch/coop" "$ctx/bin/coop"
+  cp "$bins/$arch/coop" "$ctx/bin/coop-linux-$arch"
+  if grep -q '^COPY bin/coop ' "$src/Dockerfile"; then cp "$bins/$arch/coop" "$ctx/bin/coop"; fi
   cp "$launchers/launcher-linux-$arch" "$ctx/"
 
   output="type=cacheonly"

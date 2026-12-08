@@ -87,8 +87,9 @@ check "arm64 only by default: one build" "$(grep -c 'buildx build' "$scratch/doc
 check "it is built for linux/arm64, labelled" \
   "$(grep -o -- '--platform linux/arm64 --build-arg VERSION=0.1.1 --build-arg VCS_REF=abc123' "$scratch/docker.log")" \
   "--platform linux/arm64 --build-arg VERSION=0.1.1 --build-arg VCS_REF=abc123"
-check "its context holds the arm64 binaries" "$(cat "$scratch/ctx/arm64/bin/coop" "$scratch/ctx/arm64/launcher-linux-arm64")" "coop-arm64
+check "its context holds the arm64 binaries" "$(cat "$scratch/ctx/arm64/bin/coop-linux-arm64" "$scratch/ctx/arm64/launcher-linux-arm64")" "coop-arm64
 launcher-arm64"
+check "its context has no bin/coop for a Dockerfile that does not COPY it" "$(ls "$scratch/ctx/arm64/bin")" "coop-linux-arm64"
 check "the index is tagged with each tag" "$(grep 'imagetools create' "$scratch/docker.log")" \
   "docker buildx imagetools create -t ghcr.io/t/coop:0.1.1 -t ghcr.io/t/coop:0.1 ghcr.io/t/coop@sha256:arm64"
 image "arm64 amd64" 0.1.1 abc123 0.1.1
@@ -98,6 +99,11 @@ check "both platforms: one index over both" "$(grep 'imagetools create' "$scratc
 image arm64 0.1.1 abc123
 check "no tags: the dry run pushes nothing" "$(grep -c 'push=true\|imagetools' "$scratch/docker.log" || true)" "0"
 check "an unknown platform is refused" "$(image "arm64 s390x" 0.1.1 abc123 2>/dev/null && echo built || echo refused)" "refused"
+# A tag whose Dockerfile still COPYs bin/coop (v0.2.4 and before) gets it too.
+printf 'FROM scratch\nCOPY bin/coop /usr/local/bin/coop\n' > "$scratch/src/Dockerfile"
+image arm64 0.1.1 abc123
+check "an older Dockerfile's context holds bin/coop too" "$(cat "$scratch/ctx/arm64/bin/coop" "$scratch/ctx/arm64/bin/coop-linux-arm64")" "coop-arm64
+coop-arm64"
 
 # The launcher the Dockerfile ships: a release at or after v0.1.0, the first whose health probe verifies the
 # child's certificate (tacplus-dev/launcher#7, #14), each platform's binary pinned by its sha256; and a probe
@@ -123,13 +129,20 @@ check "the base image's default is tagged and pinned by digest" \
 # Every image the release builds from is pinned by digest, never a floating tag (roadmap
 # decisions/security-gates-ship-only-2026-11-23.md, point 2; #20): each FROM, ${BASE_IMAGE} read as its
 # default, is <image>:<tag>@sha256:<digest> or a stage built above. scratch is no image: nothing to pull.
-base="$(sed -n -E 's/^ARG BASE_IMAGE=(.+)$/\1/p' "$dockerfile")"
-check "every FROM is pinned by digest" \
-  "$(awk -v base="$base" 'toupper($1) == "FROM" {
+unpinned() { # Dockerfile -> each FROM's image not pinned by digest, one a line
+  awk -v base="$(sed -n -E 's/^ARG BASE_IMAGE=(.+)$/\1/p' "$1")" 'toupper($1) == "FROM" {
        i = 2; while ($i ~ /^--/) i++; img = $i; if (img == "${BASE_IMAGE}") img = base
        if (img != "scratch" && !(img in stage) && img !~ /^[^:@ ]+:[^:@ ]+@sha256:[0-9a-f]{64}$/) print img
        if (toupper($(i + 1)) == "AS") stage[$(i + 2)] = 1
-     }' "$dockerfile")" ""
+     }' "$1"
+}
+check "every FROM is pinned by digest" "$(unpinned "$dockerfile")" ""
+# Exactly scratch passes unpinned (the launcher stage's FROM scratch); a stage passes only once built above.
+printf '%s\n' 'FROM scratch AS launcher' 'FROM scratchy' 'FROM scratch:latest' 'FROM alpine:3.24' 'FROM later' \
+  'FROM launcher' 'FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS later' \
+  > "$scratch/pinned.Dockerfile"
+check "the pin check passes exactly scratch and a stage built above" "$(unpinned "$scratch/pinned.Dockerfile" | tr '\n' ' ')" \
+  "scratchy scratch:latest alpine:3.24 later "
 check "the launcher is no longer taken from beside the Dockerfile" "$(grep -c 'COPY launcher-linux' "$dockerfile" || true)" "0"
 check "the probe is the plaintext health port" "$(grep -o -E 'HEALTH_PORT=[0-9]+' "$dockerfile")" "HEALTH_PORT=8444"
 check "the plaintext probe has no CA" "$(grep -c 'HEALTH_CA=' "$dockerfile" || true)" "0"
@@ -144,5 +157,31 @@ for want in 'apk add --no-cache' 'libssl3=3.5.10-r0' 'libcrypto3=3.5.10-r0' 'bus
   check "the last stage's apk upgrade holds '$want'" "$(grep -qF -e "$want" <<<"$upgrade" && echo yes || echo no)" "yes"
 done
 check "the apk upgrade's RUN script parses" "$(bash -n <<<"$upgrade" 2>&1 && echo ok)" "ok"
+
+# The release pipeline (tacplus-dev/looper's publish) builds the image for linux/amd64 and linux/arm64 in one
+# build, from what the gates built on one machine: the Dockerfile COPYs the binary of its platform, by a
+# ${TARGETARCH} path, and nothing from beside it without one, or one machine's binary would ship in every
+# platform's image.
+instructions="$(awk '/^[[:space:]]*#/ { next } { l = l $0 } /\\[[:space:]]*$/ { sub(/\\[[:space:]]*$/, " ", l); next } { print l; l = "" }' "$dockerfile")"
+check "the last stage COPYs its platform's coop" \
+  "$(grep -cxF 'COPY bin/coop-linux-${TARGETARCH} /usr/local/bin/coop' <<<"$stage")" "1"
+check "the last stage declares ARG TARGETARCH before that COPY" \
+  "$(awk '/^ARG TARGETARCH$/ { a = 1 } /^COPY bin\/coop-linux-/ { print (a ? "yes" : "no"); exit }' <<<"$stage")" "yes"
+beside="$(while read -r ins args; do
+  [[ "${ins^^}" == COPY || "${ins^^}" == ADD ]] && [[ " $args" != *" --from="* ]] || continue
+  read -ra w <<<"$(sed -E 's/(^|[[:space:]])--[a-z-]+(=[^[:space:]]*)?/ /g' <<<"$args")"
+  for a in "${w[@]:0:${#w[@]}-1}"; do [[ "$a" == *://* || "$a" == *'${TARGETARCH}'* ]] || printf '%s ' "$a"; done
+done <<<"$instructions")"
+check "nothing is copied from beside the Dockerfile without \${TARGETARCH}" "$beside" ""
+# The gates build that binary for both platforms (`binaries`, with a go that only says what it was asked).
+root="$(cd "$ci/.." && pwd)"
+mkdir -p "$scratch/go" "$scratch/binaries"
+printf '#!/usr/bin/env bash\necho "CGO_ENABLED=$CGO_ENABLED GOOS=$GOOS GOARCH=$GOARCH go $*" >>"$GO_LOG"\n' >"$scratch/go/go"
+chmod +x "$scratch/go/go"
+GO_LOG="$scratch/go.log" PATH="$scratch/go:$PATH" \
+  just --justfile "$root/justfile" --working-directory "$scratch/binaries" --no-deps binaries >/dev/null 2>&1 || true
+check "just binaries builds coop for amd64 and arm64" "$(cat "$scratch/go.log" 2>/dev/null)" \
+  "$(for arch in amd64 arm64; do echo "CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags=-s -w -o bin/coop-linux-$arch ./cmd/coop"; done)"
+check "the gates run just binaries" "$(just --justfile "$root/justfile" --show gates | grep -cw binaries)" "1"
 
 exit "$failed"

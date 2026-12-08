@@ -36,3 +36,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-01 looper issue Trace propagation: CreatePigeon, CancelPigeon, GetPigeon, OnMessage and CoopConfig drop the inbound trace_id on every downstream call, and no test asserts it (#7)
 - 2026-12-02 looper release v0.2.3 (https://github.com/tacplus-dev/coop/releases/tag/v0.2.3)
 - 2026-12-07 agent issue The release image ships alpine 3.24.4's OpenSSL 3.5.9-r0 and busybox 1.37.0-r31 (7 fixable HIGHs): apk upgrade with floors libssl3, libcrypto3 3.5.10-r0, busybox 1.37.0-r32 (#31)
+- 2026-12-08 looper release pipeline would refuse the image at publish (main 210d43e: bin/coop): gates build bin/coop-linux-{amd64,arm64}, the Dockerfile COPYs its platform's

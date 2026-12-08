@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Release image: the pre-built static coop binary on a minimal base. The binary
-# is built by the fleet's image pipeline against the fleet's merged protos.
+# is built by the fleet's image pipeline against the fleet's merged protos, or by
+# this repository's gates against its own (`just binaries`: bin/coop-linux-<arch>,
+# one per platform).
 #
 # Every service runs under the launcher (github.com/tacplus-dev/launcher): PID 1
 # that forwards signals, propagates the exit code, and kills a deadlocked child
@@ -45,7 +47,9 @@ RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && adduser -D -
       [ -n "$have" ] && apk version -t "$have" "${floor#*=}" | grep -qx '[=>]' \
         || { echo "${floor%%=*} ${have:-(not installed)} is older than ${floor#*=} (#31)" >&2; exit 1; }; \
     done
-COPY bin/coop /usr/local/bin/coop
+# The binary of this image's platform, as the gates built it: they run on one machine, so a
+# single bin/coop would ship that machine's binary into every platform's image.
+COPY bin/coop-linux-${TARGETARCH} /usr/local/bin/coop
 COPY --from=launcher /launcher-linux-${TARGETARCH} /usr/local/bin/launcher
 USER 65532
 # The launcher's probe is plaintext or verified TLS, never TLS unverified

@@ -101,7 +101,8 @@ git push origin v0.1.4
 
 The tag runs [release.yml](.github/workflows/release.yml), on an arm64 runner: the gates on the tag, in the
 build image its `tacplus.lock` pins ([ci/build-image.sh](ci/build-image.sh)), the static `coop` binary for
-each platform ([ci/release-binaries.sh](ci/release-binaries.sh)), then the Dockerfile, with the
+each platform ([ci/release-binaries.sh](ci/release-binaries.sh); `just gates` builds the same, `bin/coop-linux-<arch>`, for
+the looper's release pipeline), then the Dockerfile, which COPYs its platform's binary, with the
 [launcher](https://github.com/tacplus-dev/launcher) it runs under (the release `LAUNCHER_VERSION`, each
 binary pinned by the sha256 of that release's `checksums.txt`; its health probe is the chassis's plaintext
 `health_probe_port`, 8444: #14; release.yml still builds a launcher from source at `LAUNCHER_COMMIT` into the

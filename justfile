@@ -47,8 +47,18 @@ test: build
 release-test:
   ci/release_test.sh
 
+# The release image's binary, for each of its platforms (the Dockerfile COPYs bin/coop-linux-${TARGETARCH}):
+# the release pipeline ships what the gates built, and they run on one machine, so they build it for every
+# platform, not their runner's alone. The flags are ci/release-binaries.sh's.
+binaries: generate
+  #!/usr/bin/env bash
+  set -euo pipefail
+  for arch in amd64 arm64; do
+    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "bin/coop-linux-$arch" ./cmd/coop
+  done
+
 # The gates every change passes before it is pushed.
-gates: check-generated test release-test
+gates: check-generated test release-test binaries
 
 clean:
-  rm -rf tacplus coop
+  rm -rf tacplus coop bin
