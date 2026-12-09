@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/tacplus-dev/coop/tacplus/chassis/token"
 	pb "github.com/tacplus-dev/coop/tacplus/types/services/coop"
@@ -173,6 +174,10 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	if job.Labels[labelRun] != "01abc" || job.Annotations[annotationTenant] != acme {
 		t.Errorf("labels %v annotations %v", job.Labels, job.Annotations)
 	}
+	// No pigeon_scheduling: the pod has no tolerations, nodeSelector or affinity.
+	if pod.Tolerations != nil || pod.NodeSelector != nil || pod.Affinity != nil {
+		t.Fatalf("an empty pigeon_scheduling changed the pod: tolerations %v nodeSelector %v affinity %v", pod.Tolerations, pod.NodeSelector, pod.Affinity)
+	}
 
 	// A kind with a bad quantity or no image never reaches the cluster.
 	bad := &pb.Kind{Name: "bad", Image: "x", Cpu: "lots"}
@@ -184,6 +189,103 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	}
 	if len(mint.minted) != 1 {
 		t.Fatalf("validation must come before minting; minted %d", len(mint.minted))
+	}
+
+	// pigeon_scheduling lands on the pod exactly: the tolerations in order,
+	// the selector, and one required node affinity term (#35).
+	cfg.PigeonScheduling = &pb.PigeonScheduling{
+		Tolerations: []*pb.Toleration{
+			{Key: "kubernetes.io/arch", Operator: pb.TolerationOperator_TOLERATION_OPERATOR_EQUAL, Value: "arm64", Effect: pb.TaintEffect_TAINT_EFFECT_NO_SCHEDULE},
+			{Key: "tacplus.dev/pool", Operator: pb.TolerationOperator_TOLERATION_OPERATOR_EQUAL, Value: "tenant", Effect: pb.TaintEffect_TAINT_EFFECT_NO_SCHEDULE},
+			{Key: "node.kubernetes.io/unreachable", Operator: pb.TolerationOperator_TOLERATION_OPERATOR_EXISTS, Effect: pb.TaintEffect_TAINT_EFFECT_NO_EXECUTE, TolerationSeconds: ptr.To(int64(30))},
+		},
+		NodeSelector: map[string]string{"tacplus.dev/pool": "tenant"},
+		NodeAffinity: []*pb.NodeSelectorRequirement{
+			{Key: "kubernetes.io/arch", Operator: pb.NodeSelectorOperator_NODE_SELECTOR_OPERATOR_IN, Values: []string{"arm64", "amd64"}},
+			{Key: "tacplus.dev/drain", Operator: pb.NodeSelectorOperator_NODE_SELECTOR_OPERATOR_DOES_NOT_EXIST},
+		},
+	}
+	if _, err := r.Start(ctx, cfg, liveRun("01sched", pb.RunState_RUN_STATE_REQUESTED), cfg.Kinds[0], nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	scheduled, err := client.BatchV1().Jobs("schematic-pigeons").Get(ctx, "pigeon-01sched", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spod := scheduled.Spec.Template.Spec
+	if want := []corev1.Toleration{
+		{Key: "kubernetes.io/arch", Operator: corev1.TolerationOpEqual, Value: "arm64", Effect: corev1.TaintEffectNoSchedule},
+		{Key: "tacplus.dev/pool", Operator: corev1.TolerationOpEqual, Value: "tenant", Effect: corev1.TaintEffectNoSchedule},
+		{Key: "node.kubernetes.io/unreachable", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute, TolerationSeconds: ptr.To(int64(30))},
+	}; !reflect.DeepEqual(spod.Tolerations, want) {
+		t.Fatalf("tolerations %+v, want %+v", spod.Tolerations, want)
+	}
+	if want := map[string]string{"tacplus.dev/pool": "tenant"}; !reflect.DeepEqual(spod.NodeSelector, want) {
+		t.Fatalf("nodeSelector %v, want %v", spod.NodeSelector, want)
+	}
+	if want := (&corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{
+			{Key: "kubernetes.io/arch", Operator: corev1.NodeSelectorOpIn, Values: []string{"arm64", "amd64"}},
+			{Key: "tacplus.dev/drain", Operator: corev1.NodeSelectorOpDoesNotExist},
+		}}}},
+	}}); !reflect.DeepEqual(spod.Affinity, want) {
+		t.Fatalf("affinity %+v, want %+v", spod.Affinity, want)
+	}
+	// Nothing else about the pod changes: the same run started without it
+	// has the same pod but for those three.
+	plainClient := fake.NewClientset()
+	plainRunner := &JobRunner{Client: plainClient, Mint: &fakeMint{}, Bootstrap: r.Bootstrap, FleetNamespace: r.FleetNamespace, Now: r.Now}
+	if _, err := plainRunner.Start(ctx, jobsCfg(), liveRun("01sched", pb.RunState_RUN_STATE_REQUESTED), cfg.Kinds[0], nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := plainClient.BatchV1().Jobs("schematic-pigeons").Get(ctx, "pigeon-01sched", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduled.Spec.Template.Spec.Tolerations, scheduled.Spec.Template.Spec.NodeSelector, scheduled.Spec.Template.Spec.Affinity = nil, nil, nil
+	if !reflect.DeepEqual(scheduled.Spec, plain.Spec) {
+		t.Fatalf("pigeon_scheduling changed more than the pod's scheduling:\n%+v\n%+v", scheduled.Spec, plain.Spec)
+	}
+}
+
+// A pigeon_scheduling the Kubernetes API has no word for is refused when the
+// config is validated, before any Job is built (#35).
+func TestConfigRefusesBadPigeonScheduling(t *testing.T) {
+	good := func() *pb.Config {
+		cfg := jobsCfg()
+		cfg.PigeonScheduling = &pb.PigeonScheduling{
+			Tolerations:  []*pb.Toleration{{Key: "tacplus.dev/pool", Operator: pb.TolerationOperator_TOLERATION_OPERATOR_EQUAL, Value: "tenant", Effect: pb.TaintEffect_TAINT_EFFECT_NO_SCHEDULE}},
+			NodeSelector: map[string]string{"tacplus.dev/pool": "tenant"},
+			NodeAffinity: []*pb.NodeSelectorRequirement{{Key: "kubernetes.io/arch", Operator: pb.NodeSelectorOperator_NODE_SELECTOR_OPERATOR_IN, Values: []string{"arm64"}}},
+		}
+		return cfg
+	}
+	if err := pb.ValidateConfig(good()); err != nil {
+		t.Fatalf("a good pigeon_scheduling is refused: %v", err)
+	}
+	for name, spoil := range map[string]func(*pb.PigeonScheduling){
+		"no toleration operator": func(s *pb.PigeonScheduling) {
+			s.Tolerations[0].Operator = pb.TolerationOperator_TOLERATION_OPERATOR_UNSPECIFIED
+		},
+		"unknown toleration operator": func(s *pb.PigeonScheduling) { s.Tolerations[0].Operator = 99 },
+		"no toleration effect":        func(s *pb.PigeonScheduling) { s.Tolerations[0].Effect = pb.TaintEffect_TAINT_EFFECT_UNSPECIFIED },
+		"unknown toleration effect":   func(s *pb.PigeonScheduling) { s.Tolerations[0].Effect = 99 },
+		"no node affinity operator": func(s *pb.PigeonScheduling) {
+			s.NodeAffinity[0].Operator = pb.NodeSelectorOperator_NODE_SELECTOR_OPERATOR_UNSPECIFIED
+		},
+		"unknown node affinity operator": func(s *pb.PigeonScheduling) { s.NodeAffinity[0].Operator = 99 },
+		"no node affinity key":           func(s *pb.PigeonScheduling) { s.NodeAffinity[0].Key = "" },
+		"too many tolerations": func(s *pb.PigeonScheduling) {
+			for len(s.Tolerations) <= 32 {
+				s.Tolerations = append(s.Tolerations, s.Tolerations[0])
+			}
+		},
+	} {
+		cfg := good()
+		spoil(cfg.PigeonScheduling)
+		if err := pb.ValidateConfig(cfg); err == nil {
+			t.Errorf("%s: config accepted", name)
+		}
 	}
 }
 

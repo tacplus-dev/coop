@@ -163,6 +163,10 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 	if err != nil {
 		return "", err
 	}
+	tolerations, nodeSelector, affinity, err := podScheduling(cfg.GetPigeonScheduling())
+	if err != nil {
+		return "", err
+	}
 	hostname := pigeonHostname(run)
 	config, err := pigeonBootstrap(r.Bootstrap, pigeonAdvertiseHost(run, ns))
 	if err != nil {
@@ -212,6 +216,10 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 					RestartPolicy:                corev1.RestartPolicyNever,
 					AutomountServiceAccountToken: ptr.To(false),
 					DNSConfig:                    &corev1.PodDNSConfig{Searches: []string{r.FleetNamespace + ".svc.cluster.local"}},
+					// Where the tenant's workloads run (pigeon_scheduling, #35).
+					Tolerations:  tolerations,
+					NodeSelector: nodeSelector,
+					Affinity:     affinity,
 					SecurityContext: &corev1.PodSecurityContext{
 						// The Secret's files are root's; fsGroup makes them the pod's
 						// group's, which the 0440 mode lets the pigeon read.
@@ -415,4 +423,71 @@ func kindLimits(kind *pb.Kind) (corev1.ResourceList, error) {
 		limits[corev1.ResourceMemory] = q
 	}
 	return limits, nil
+}
+
+// podScheduling is the pigeon pod's tolerations, nodeSelector and affinity
+// from the config's pigeon_scheduling, copied exactly (#35); each is nil when
+// its part of the field is empty, so an unset field leaves the pod as it was.
+func podScheduling(s *pb.PigeonScheduling) ([]corev1.Toleration, map[string]string, *corev1.Affinity, error) {
+	var tolerations []corev1.Toleration
+	for _, t := range s.GetTolerations() {
+		var op corev1.TolerationOperator
+		switch t.GetOperator() {
+		case pb.TolerationOperator_TOLERATION_OPERATOR_EQUAL:
+			op = corev1.TolerationOpEqual
+		case pb.TolerationOperator_TOLERATION_OPERATOR_EXISTS:
+			op = corev1.TolerationOpExists
+		default:
+			return nil, nil, nil, fmt.Errorf("pigeon_scheduling toleration %q has operator %s", t.GetKey(), t.GetOperator())
+		}
+		var effect corev1.TaintEffect
+		switch t.GetEffect() {
+		case pb.TaintEffect_TAINT_EFFECT_NO_SCHEDULE:
+			effect = corev1.TaintEffectNoSchedule
+		case pb.TaintEffect_TAINT_EFFECT_PREFER_NO_SCHEDULE:
+			effect = corev1.TaintEffectPreferNoSchedule
+		case pb.TaintEffect_TAINT_EFFECT_NO_EXECUTE:
+			effect = corev1.TaintEffectNoExecute
+		default:
+			return nil, nil, nil, fmt.Errorf("pigeon_scheduling toleration %q has effect %s", t.GetKey(), t.GetEffect())
+		}
+		toleration := corev1.Toleration{Key: t.GetKey(), Operator: op, Value: t.GetValue(), Effect: effect}
+		if t.TolerationSeconds != nil {
+			toleration.TolerationSeconds = ptr.To(t.GetTolerationSeconds())
+		}
+		tolerations = append(tolerations, toleration)
+	}
+	var selector map[string]string
+	if len(s.GetNodeSelector()) > 0 {
+		selector = make(map[string]string, len(s.GetNodeSelector()))
+		for k, v := range s.GetNodeSelector() {
+			selector[k] = v
+		}
+	}
+	var affinity *corev1.Affinity
+	if len(s.GetNodeAffinity()) > 0 {
+		var term corev1.NodeSelectorTerm
+		for _, req := range s.GetNodeAffinity() {
+			var op corev1.NodeSelectorOperator
+			switch req.GetOperator() {
+			case pb.NodeSelectorOperator_NODE_SELECTOR_OPERATOR_IN:
+				op = corev1.NodeSelectorOpIn
+			case pb.NodeSelectorOperator_NODE_SELECTOR_OPERATOR_NOT_IN:
+				op = corev1.NodeSelectorOpNotIn
+			case pb.NodeSelectorOperator_NODE_SELECTOR_OPERATOR_EXISTS:
+				op = corev1.NodeSelectorOpExists
+			case pb.NodeSelectorOperator_NODE_SELECTOR_OPERATOR_DOES_NOT_EXIST:
+				op = corev1.NodeSelectorOpDoesNotExist
+			default:
+				return nil, nil, nil, fmt.Errorf("pigeon_scheduling node_affinity %q has operator %s", req.GetKey(), req.GetOperator())
+			}
+			term.MatchExpressions = append(term.MatchExpressions, corev1.NodeSelectorRequirement{
+				Key: req.GetKey(), Operator: op, Values: append([]string(nil), req.GetValues()...),
+			})
+		}
+		affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{term}},
+		}}
+	}
+	return tolerations, selector, affinity, nil
 }

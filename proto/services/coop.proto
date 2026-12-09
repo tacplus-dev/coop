@@ -72,6 +72,69 @@ message Kind {
   pigeon.FromPigeon mock_result = 9;
 }
 
+// TolerationOperator is a Kubernetes toleration's operator.
+enum TolerationOperator {
+  TOLERATION_OPERATOR_UNSPECIFIED = 0;
+  TOLERATION_OPERATOR_EQUAL = 1;
+  TOLERATION_OPERATOR_EXISTS = 2;
+}
+
+// TaintEffect is the taint effect a toleration tolerates.
+enum TaintEffect {
+  TAINT_EFFECT_UNSPECIFIED = 0;
+  TAINT_EFFECT_NO_SCHEDULE = 1;
+  TAINT_EFFECT_PREFER_NO_SCHEDULE = 2;
+  TAINT_EFFECT_NO_EXECUTE = 3;
+}
+
+// NodeSelectorOperator is a node affinity match expression's operator.
+enum NodeSelectorOperator {
+  NODE_SELECTOR_OPERATOR_UNSPECIFIED = 0;
+  NODE_SELECTOR_OPERATOR_IN = 1;
+  NODE_SELECTOR_OPERATOR_NOT_IN = 2;
+  NODE_SELECTOR_OPERATOR_EXISTS = 3;
+  NODE_SELECTOR_OPERATOR_DOES_NOT_EXIST = 4;
+}
+
+// Toleration is a Kubernetes pod toleration (core/v1 Toleration).
+message Toleration {
+  // key is empty only with EXISTS, which then tolerates every taint.
+  string key = 1 [(spec.assert_max_size) = 317];
+  TolerationOperator operator = 2 [(spec.assert_enum_defined) = true];
+  // value is empty with EXISTS.
+  string value = 3 [(spec.assert_max_size) = 63];
+  TaintEffect effect = 4 [(spec.assert_enum_defined) = true];
+  // toleration_seconds bounds how long a NO_EXECUTE toleration holds;
+  // unset, forever.
+  optional int64 toleration_seconds = 5;
+}
+
+// NodeSelectorRequirement is one match expression of a required node
+// affinity term (core/v1 NodeSelectorRequirement).
+message NodeSelectorRequirement {
+  string key = 1 [(spec.assert_required) = true, (spec.assert_max_size) = 317];
+  NodeSelectorOperator operator = 2 [(spec.assert_enum_defined) = true];
+  // values: non-empty with IN and NOT_IN, empty with EXISTS and DOES_NOT_EXIST.
+  repeated string values = 3 [(spec.assert_max_size) = 64, (spec.assert_element_max_size) = 63];
+}
+
+// PigeonScheduling is where a pigeon Job's pod may run: the tenant
+// workloads' scheduling policy. The operator renders it from the same helper
+// that gives the tenant Deployments and StatefulSets their tolerations, pool
+// nodeSelector and affinity (tacplus-dev/operator#89), so a pigeon lands
+// where its tenant's workloads do. The coop does not copy its own pod's
+// scheduling instead: a shared coop sits on the core pool and would send
+// every tenant's pigeons there.
+message PigeonScheduling {
+  // tolerations become the pod's tolerations, in order.
+  repeated Toleration tolerations = 1 [(spec.assert_max_size) = 32];
+  // node_selector becomes the pod's nodeSelector.
+  map<string, string> node_selector = 2 [(spec.assert_max_size) = 32];
+  // node_affinity becomes one required-during-scheduling node selector term
+  // (all of them must match); empty, the pod has no node affinity.
+  repeated NodeSelectorRequirement node_affinity = 3 [(spec.assert_max_size) = 32];
+}
+
 message Config {
   option (spec.grpc_config) = {service_name: "coop"};
 
@@ -103,6 +166,9 @@ message Config {
   // entries, a tenant with none is refused; nothing falls back to
   // pigeons_namespace (#17).
   map<string, string> pigeons_namespaces = 9 [(spec.assert_max_size) = 256];
+  // pigeon_scheduling is copied onto every pigeon Job's pod (tolerations,
+  // nodeSelector, required node affinity); unset, the pod has none (#35).
+  PigeonScheduling pigeon_scheduling = 10;
 }
 
 // ============================================================================

@@ -73,6 +73,11 @@ Run ids are ULIDs; the thread id is the run id.
   is the coop's own with `advertise_host` set to that name (every other key kept). No
   `SERVICE_ADVERTISE_HOST`: no chassis reads it.
 
+  Where a pigeon's pod may run (#35): `pigeon_scheduling` (tolerations, `node_selector`, and
+  `node_affinity` match expressions) is copied onto every Job's pod as its tolerations, nodeSelector
+  and one required node affinity term; the operator renders it from the tenant workloads' scheduling
+  (tacplus-dev/operator#89), and unset, the pod has none.
+
 A periodic tick ends runs past `deadline_ms` (`DEADLINE`) and runs that did not report `Ready`
 within `ready_timeout_ms` (`FAILED`). Setting `paused` or `paused_tenants` kills the live runs
 it covers.
