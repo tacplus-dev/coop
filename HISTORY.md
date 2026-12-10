@@ -44,3 +44,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-08 project looper tacplus.lock: tacplus main commit 5e7e5901 → 591a2681 (the chassis: Go pool drops its active endpoint when none is routable, Rust static pool keeps redialing endpoints down at startup, Rust/Java keep the refresh token across renewals: tacplus#1246, #1248, #1249); build image unchanged
 
 - 2026-12-09: pigeon Jobs carry the tenant's scheduling policy from coop's config: a typed `pigeon_scheduling` (tolerations, node_selector, required node_affinity terms) on Config, copied exactly onto the Job's pod; absent = the pod as before; the operator renders it from its tenant scheduling helper (operator#89) (#35).
+- 2026-12-10 project looper: pin tacplus main 4437592c (tacplus#1256: the explicit tenant settings-write grant; stratum's contract now declares its SliceWriter, which an older tacplus cannot read); build image unchanged.
