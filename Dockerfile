@@ -17,15 +17,15 @@
 # rebuild of the same commit ships the same, scanned base (#20, #21); nightly maintenance
 # moves the digest (tacplus-dev/looper#234). ci/release_test.sh fails on any FROM without one.
 ARG BASE_IMAGE=alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-ARG LAUNCHER_VERSION=v0.1.0
+ARG LAUNCHER_VERSION=v0.1.1
 
 # One stage holds both platforms' binaries, each under its own name; the image copies
 # its own platform's (TARGETARCH). No FROM names a stage through an ARG, which trivy
 # reads as an untagged image (DS-0001, #16).
 FROM scratch AS launcher
 ARG LAUNCHER_VERSION
-ADD --checksum=sha256:903693ab56879b5a5b54779c3e20efa3ddd5f1269fb0c2274882befb7df69e0f --chmod=755 https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-amd64 /launcher-linux-amd64
-ADD --checksum=sha256:f07933da11e08812afa87d814ecbd187087f20c2af7f62d0c1d356754643ec16 --chmod=755 https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-arm64 /launcher-linux-arm64
+ADD --checksum=sha256:f1c6685461b798eb5fc438e87db1012afccef77256d40bd8879078881a6c1a88 --chmod=755 https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-amd64 /launcher-linux-amd64
+ADD --checksum=sha256:34a6a263673fd53f7c55a0520068b0f218a6b8c35bcb6d18fa949808e01c3119 --chmod=755 https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-arm64 /launcher-linux-arm64
 
 FROM ${BASE_IMAGE}
 ARG TARGETARCH
