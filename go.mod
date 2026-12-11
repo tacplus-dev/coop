@@ -2,6 +2,8 @@ module github.com/tacplus-dev/coop
 
 go 1.26.0
 
+toolchain go1.27.5
+
 require (
 	github.com/dsnet/compress v0.0.1
 	github.com/golang-jwt/jwt/v5 v5.3.1
