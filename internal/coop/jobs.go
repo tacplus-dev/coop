@@ -13,6 +13,8 @@ import (
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -52,6 +54,15 @@ const (
 	pigeonConfigDir = "/etc/tacplus"
 	// bootstrapTokenMax is kernel's cap on a workload bootstrap token's life.
 	bootstrapTokenMax = 300 * time.Second
+	// mintAttempts bounds how often Start sends the pigeon's MintWorkload: a
+	// kernel endpoint that is reconnecting (a kernel pod restarted) fails one
+	// call, and the generated client makes only the one (tacplus#1169).
+	mintAttempts = 4
+	// mintAttemptTimeout is one attempt's own deadline, shorter than the
+	// dog's, so a dial hung on a gone pod's address leaves time for another.
+	mintAttemptTimeout = 10 * time.Second
+	// mintMaxBackoff caps the wait between attempts, which starts at 250ms.
+	mintMaxBackoff = 2 * time.Second
 	// readyGrace is added to a Job's activeDeadlineSeconds past the run's
 	// deadline: the coop ends the run at the deadline itself; this is the
 	// backstop if the coop is not there to.
@@ -80,6 +91,10 @@ type JobRunner struct {
 	// gets it as a DNS search domain.
 	FleetNamespace string
 	Now            func() time.Time
+	// MintAttemptTimeout and MintBackoff replace mintAttemptTimeout and the
+	// first backoff (250ms) when set; tests set them.
+	MintAttemptTimeout time.Duration
+	MintBackoff        time.Duration
 }
 
 func (r *JobRunner) now() time.Time {
@@ -143,6 +158,59 @@ func jobNamespace(cfg *pb.Config, run *pb.LiveRun) string {
 	return cfg.GetPigeonsNamespace()
 }
 
+// mintWorkload sends req to kernel until it is minted, it is refused, or
+// mintAttempts are spent. Kernel's MintWorkload is stateless (it signs a new
+// bootstrap token and writes nothing), so sending the same request again is
+// safe, and every attempt carries the same trace_id. Only what did not reach
+// a serving kernel is tried again: Unavailable, an attempt's own deadline, and
+// an error that is no gRPC status at all, which is the chassis pool refusing
+// the call before sending it (service "kernel": no healthy endpoints
+// available). A refusal (PermissionDenied, Unauthenticated, ...) is final.
+func (r *JobRunner) mintWorkload(ctx context.Context, req *tokenrequest_pb.WorkloadMintRequest) (*tokenrequest_pb.WorkloadMintResponse, error) {
+	timeout := r.MintAttemptTimeout
+	if timeout <= 0 {
+		timeout = mintAttemptTimeout
+	}
+	backoff := min(r.MintBackoff, mintMaxBackoff)
+	if backoff <= 0 {
+		backoff = 250 * time.Millisecond
+	}
+
+	var lastErr error
+	attempts := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			lastErr = err
+			break
+		}
+		if attempts > 0 {
+			zap.L().Warn("minting the pigeon's identity: retrying", zap.String("workload_name", req.GetWorkloadName()),
+				zap.String("trace_id", req.GetTraceId()), zap.Int("attempt", attempts), zap.Error(lastErr))
+		}
+		attempts++
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		minted, err := r.Mint.MintWorkload(attemptCtx, req)
+		cancel()
+		if err == nil {
+			return minted, nil
+		}
+		lastErr = err
+		st, ok := status.FromError(err)
+		if attempts == mintAttempts || ctx.Err() != nil || (ok && st.Code() != codes.Unavailable && st.Code() != codes.DeadlineExceeded) {
+			break
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= backoff {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(backoff):
+		}
+		backoff = min(2*backoff, mintMaxBackoff)
+	}
+	return nil, fmt.Errorf("minting the pigeon's identity (%d attempts): %w", attempts, lastErr)
+}
+
 // Start mints the pigeon's identity, under trace, writes the run's Secret and
 // creates its Job. The pigeon's SPIFFE id is the minted token's subject.
 func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, kind *pb.Kind, _ []byte, trace string) (string, error) {
@@ -180,11 +248,11 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 	// The pigeon is minted under the dog that asked for it (the coop is the
 	// fleet's workload broker, kernel Delegate.workload_broker), so its
 	// identity is <dog>/workloads/pigeon-<run>, in the dog's tenant.
-	minted, err := r.Mint.MintWorkload(ctx, &tokenrequest_pb.WorkloadMintRequest{
+	minted, err := r.mintWorkload(ctx, &tokenrequest_pb.WorkloadMintRequest{
 		WorkloadName: jobName(run), Terminal: true, Exp: exp.Unix(), ParentSpiffeId: run.GetCallerSpiffeId(), TraceId: trace,
 	})
 	if err != nil {
-		return "", fmt.Errorf("minting the pigeon's identity: %w", err)
+		return "", err
 	}
 	bootstrap := token.NewImmutableToken(minted.GetBootstrapToken())
 	pigeonID := bootstrap.GetSubject()

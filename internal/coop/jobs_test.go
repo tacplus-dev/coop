@@ -6,14 +6,17 @@ package coop
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -35,14 +38,20 @@ import (
 
 // fakeMint mints a workload token under the coop and remembers what it did.
 type fakeMint struct {
-	minted  []*tokenrequest_pb.WorkloadMintRequest
-	revoked []string
+	minted    []*tokenrequest_pb.WorkloadMintRequest
+	mintError func(context.Context, int) error
+	revoked   []string
 	// revokeTraces is the trace_id each revoke carried.
 	revokeTraces []string
 }
 
-func (m *fakeMint) MintWorkload(_ context.Context, req *tokenrequest_pb.WorkloadMintRequest, _ ...grpc.CallOption) (*tokenrequest_pb.WorkloadMintResponse, error) {
+func (m *fakeMint) MintWorkload(ctx context.Context, req *tokenrequest_pb.WorkloadMintRequest, _ ...grpc.CallOption) (*tokenrequest_pb.WorkloadMintResponse, error) {
 	m.minted = append(m.minted, req)
+	if m.mintError != nil {
+		if err := m.mintError(ctx, len(m.minted)); err != nil {
+			return nil, err
+		}
+	}
 	parent := req.GetParentSpiffeId()
 	if parent == "" {
 		parent = coopID
@@ -66,6 +75,117 @@ func jobsCfg() *pb.Config {
 func liveRun(id string, state pb.RunState) *pb.LiveRun {
 	return &pb.LiveRun{RunId: id, ThreadId: id, TenantNamespace: acme, CallerSpiffeId: dogAcme, Kind: "echo.ping",
 		State: state, DeadlineMs: time.Unix(1_700_000_000, 0).Add(10 * time.Minute).UnixMilli()}
+}
+
+func startMintRun(ctx context.Context, r *JobRunner) error {
+	cfg := jobsCfg()
+	_, err := r.Start(ctx, cfg, liveRun("01abc", pb.RunState_RUN_STATE_REQUESTED), cfg.Kinds[0], nil, "trace-mint")
+	return err
+}
+
+func TestJobRunnerMintRetriesTransientErrors(t *testing.T) {
+	for name, first := range map[string]error{
+		"unavailable": status.Error(codes.Unavailable, "connection lost"),
+		"pool":        errors.New(`service "kernel": no healthy endpoints available`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			mint := &fakeMint{mintError: func(_ context.Context, attempt int) error {
+				if attempt == 1 {
+					return first
+				}
+				return nil
+			}}
+			r := &JobRunner{Client: fake.NewClientset(), Mint: mint, FleetNamespace: "schematic", MintBackoff: time.Millisecond}
+			if err := startMintRun(t.Context(), r); err != nil {
+				t.Fatal(err)
+			}
+			if len(mint.minted) != 2 || mint.minted[0] != mint.minted[1] || mint.minted[0].GetTraceId() != "trace-mint" {
+				t.Fatalf("want two calls with the same traced request, got %v", mint.minted)
+			}
+		})
+	}
+}
+
+func TestJobRunnerMintFailure(t *testing.T) {
+	for _, tc := range []struct {
+		code     codes.Code
+		attempts int
+	}{
+		{codes.PermissionDenied, 1}, {codes.InvalidArgument, 1}, {codes.Unauthenticated, 1},
+		{codes.FailedPrecondition, 1}, {codes.Internal, 1}, {codes.Unknown, 1}, {codes.Unavailable, 4},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			var last error
+			mint := &fakeMint{mintError: func(_ context.Context, attempt int) error {
+				last = status.Errorf(tc.code, "mint failure %d", attempt)
+				return last
+			}}
+			client := fake.NewClientset()
+			r := &JobRunner{Client: client, Mint: mint, FleetNamespace: "schematic", MintBackoff: time.Millisecond}
+			err := startMintRun(t.Context(), r)
+			if len(mint.minted) != tc.attempts {
+				t.Errorf("mint calls = %d, want %d", len(mint.minted), tc.attempts)
+			}
+			prefix := fmt.Sprintf("minting the pigeon's identity (%d attempts): ", tc.attempts)
+			if err == nil || !errors.Is(err, last) || err.Error() != prefix+last.Error() {
+				t.Errorf("Start error = %v, want mint context and wrapped %v", err, last)
+			}
+			if actions := client.Actions(); len(actions) != 0 {
+				t.Fatalf("mint failure reached Kubernetes: %v", actions)
+			}
+		})
+	}
+}
+
+func TestJobRunnerMintCancelDuringBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		mint := &fakeMint{mintError: func(_ context.Context, _ int) error {
+			return status.Error(codes.Unavailable, "connection lost")
+		}}
+		r := &JobRunner{Client: fake.NewClientset(), Mint: mint, FleetNamespace: "schematic"}
+		start := time.Now()
+		timer := time.AfterFunc(25*time.Millisecond, cancel)
+		defer timer.Stop()
+		err := startMintRun(ctx, r)
+		if err == nil || len(mint.minted) != 1 || time.Since(start) != 25*time.Millisecond {
+			t.Fatalf("Start returned %v after %v and %d calls", err, time.Since(start), len(mint.minted))
+		}
+	})
+}
+
+func TestJobRunnerMintAttemptTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		mint := &fakeMint{mintError: func(ctx context.Context, attempt int) error {
+			if attempt == 1 {
+				<-ctx.Done()
+				return status.FromContextError(ctx.Err()).Err()
+			}
+			return ctx.Err()
+		}}
+		r := &JobRunner{Client: fake.NewClientset(), Mint: mint, FleetNamespace: "schematic", MintAttemptTimeout: 10 * time.Millisecond}
+		if err := startMintRun(ctx, r); err != nil || len(mint.minted) != 2 {
+			t.Fatalf("Start returned %v after %d calls", err, len(mint.minted))
+		}
+	})
+}
+
+func TestJobRunnerMintDeadlineBeforeBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		last := status.Error(codes.Unavailable, "connection lost")
+		mint := &fakeMint{mintError: func(context.Context, int) error { return last }}
+		r := &JobRunner{Client: fake.NewClientset(), Mint: mint, FleetNamespace: "schematic"}
+		start := time.Now()
+		err := startMintRun(ctx, r)
+		if !errors.Is(err, last) || len(mint.minted) != 1 || time.Since(start) != 0 {
+			t.Fatalf("Start returned %v after %v and %d calls", err, time.Since(start), len(mint.minted))
+		}
+	})
 }
 
 func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
