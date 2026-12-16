@@ -99,7 +99,7 @@ enum NodeSelectorOperator {
 // Toleration is a Kubernetes pod toleration (core/v1 Toleration).
 message Toleration {
   // key is empty only with EXISTS, which then tolerates every taint.
-  string key = 1 [(spec.assert_max_size) = 317];
+  string key = 1 [(spec.not_sensitive) = true, (spec.assert_max_size) = 317];
   TolerationOperator operator = 2 [(spec.assert_enum_defined) = true];
   // value is empty with EXISTS.
   string value = 3 [(spec.assert_max_size) = 63];
@@ -112,7 +112,7 @@ message Toleration {
 // NodeSelectorRequirement is one match expression of a required node
 // affinity term (core/v1 NodeSelectorRequirement).
 message NodeSelectorRequirement {
-  string key = 1 [(spec.assert_required) = true, (spec.assert_max_size) = 317];
+  string key = 1 [(spec.not_sensitive) = true, (spec.assert_required) = true, (spec.assert_max_size) = 317];
   NodeSelectorOperator operator = 2 [(spec.assert_enum_defined) = true];
   // values: non-empty with IN and NOT_IN, empty with EXISTS and DOES_NOT_EXIST.
   repeated string values = 3 [(spec.assert_max_size) = 64, (spec.assert_element_max_size) = 63];
