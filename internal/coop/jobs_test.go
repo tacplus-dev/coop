@@ -191,6 +191,11 @@ func TestJobRunnerMintDeadlineBeforeBackoff(t *testing.T) {
 func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewClientset()
+	// The fake client doesn't assign a UID like the API server does.
+	client.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		a.(k8stesting.CreateAction).GetObject().(*batchv1.Job).UID = "job-uid"
+		return false, nil, nil
+	})
 	mint := &fakeMint{}
 	r := &JobRunner{Client: client, Mint: mint, Bootstrap: []byte("endpoints: []\n"), FleetNamespace: "schematic", Now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
 	cfg := jobsCfg()
@@ -212,6 +217,11 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	if m := mint.minted[0]; m.GetTraceId() != "trace-start" {
 		t.Fatalf("mint request carries trace_id %q, want %q", m.GetTraceId(), "trace-start")
 	}
+	for _, a := range client.Actions() {
+		if a.GetResource().Resource == "secrets" && a.GetVerb() != "create" {
+			t.Fatalf("Start called %s on secrets", a.GetVerb())
+		}
+	}
 	secret, err := client.CoreV1().Secrets("schematic-pigeons").Get(ctx, "pigeon-01abc", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -224,12 +234,13 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	}) {
 		t.Fatalf("secret bootstrap.yaml %v", got)
 	}
-	if len(secret.OwnerReferences) != 1 || secret.OwnerReferences[0].Kind != "Job" || secret.OwnerReferences[0].Name != "pigeon-01abc" {
-		t.Fatalf("secret is not owned by its job: %v", secret.OwnerReferences)
-	}
 	job, err := client.BatchV1().Jobs("schematic-pigeons").Get(ctx, "pigeon-01abc", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if owners := secret.OwnerReferences; len(owners) != 1 || owners[0].Kind != "Job" ||
+		owners[0].Name != job.Name || job.UID == "" || owners[0].UID != job.UID {
+		t.Fatalf("secret owners %v, want Job %s with UID %q", owners, job.Name, job.UID)
 	}
 	pod := job.Spec.Template.Spec
 	c := pod.Containers[0]
@@ -438,23 +449,28 @@ func TestJobRunnerStopCheckReconcile(t *testing.T) {
 		t.Fatalf("failed job: %v %v %q %v", ended, reason, detail, err)
 	}
 
-	// Stop deletes the Job and Secret and revokes the identity, under the
-	// trace of what stopped it.
-	if err := r.Stop(ctx, cfg, run, "trace-stop"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.BatchV1().Jobs(cfg.PigeonsNamespace).Get(ctx, "pigeon-01abc", metav1.GetOptions{}); err == nil {
-		t.Fatal("job survived Stop")
-	}
-	if _, err := client.CoreV1().Secrets(cfg.PigeonsNamespace).Get(ctx, "pigeon-01abc", metav1.GetOptions{}); err == nil {
-		t.Fatal("secret survived Stop")
-	}
-	if len(mint.revoked) != 1 || mint.revoked[0] != id || mint.revokeTraces[0] != "trace-stop" {
-		t.Fatalf("revoked %v, trace_ids %q", mint.revoked, mint.revokeTraces)
-	}
-	// Stopping again is a no-op, and a gone Job reads as ended.
-	if err := r.Stop(ctx, cfg, run, ""); err != nil {
-		t.Fatalf("second stop: %v", err)
+	// The fake client doesn't garbage collect owned Secrets. Check the
+	// foreground Job deletion on both the first stop and the missing Job retry.
+	for i, trace := range []string{"trace-stop", "trace-retry"} {
+		client.ClearActions()
+		if err := r.Stop(ctx, cfg, run, trace); err != nil {
+			t.Fatalf("Stop %d: %v", i+1, err)
+		}
+		actions := client.Actions()
+		if len(actions) != 1 || !actions[0].Matches("delete", "jobs") {
+			t.Fatalf("Stop %d: want only a Job delete, got %v", i+1, actions)
+		}
+		del := actions[0].(k8stesting.DeleteAction)
+		if del.GetNamespace() != job.Namespace || del.GetName() != job.Name ||
+			ptr.Deref(del.GetDeleteOptions().PropagationPolicy, "") != metav1.DeletePropagationForeground {
+			t.Fatalf("want foreground deletion of %s/%s, got %v", job.Namespace, job.Name, del)
+		}
+		if _, err := client.BatchV1().Jobs(job.Namespace).Get(ctx, job.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected missing Job after Stop, got %v", err)
+		}
+		if len(mint.revoked) != i+1 || mint.revoked[i] != id || mint.revokeTraces[i] != trace {
+			t.Fatalf("revoked %v, trace_ids %q", mint.revoked, mint.revokeTraces)
+		}
 	}
 	if ended, reason, _, _ := r.Check(ctx, cfg, run); !ended || reason != pb.EndReason_END_REASON_FAILED {
 		t.Fatalf("gone job: %v %v", ended, reason)

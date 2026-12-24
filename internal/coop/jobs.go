@@ -379,10 +379,6 @@ func (r *JobRunner) Stop(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, t
 	if err := r.Client.BatchV1().Jobs(ns).Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &policy}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("deleting job %s: %w", name, err)
 	}
-	// trace: unrelated: the Kubernetes API carries no trace_id.
-	if err := r.Client.CoreV1().Secrets(ns).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("deleting secret %s: %w", name, err)
-	}
 	if id := run.GetPigeonSpiffeId(); id != "" {
 		if err := r.Mint.RevokeWorkload(ctx, &kernel_pb.WorkloadRevokeRequest{SpiffeId: id, TraceId: trace}); err != nil {
 			// Not fatal: the pod is gone and the token's TTL bounds the rest.
