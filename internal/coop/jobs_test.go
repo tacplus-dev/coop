@@ -229,6 +229,9 @@ func TestJobRunnerStartCreatesSecretAndJob(t *testing.T) {
 	if string(secret.Data["bootstrap.token"]) != "hdr.payload.sig" {
 		t.Fatalf("secret data %v", secret.Data)
 	}
+	if secret.Immutable == nil || !*secret.Immutable {
+		t.Error("bootstrap secret must be immutable")
+	}
 	if got := bootstrapFields(t, secret.Data["bootstrap.yaml"]); !reflect.DeepEqual(got, map[string]any{
 		"endpoints": []any{}, "advertise_host": "pigeon-01abc.pigeons.schematic-pigeons.svc.cluster.local",
 	}) {
@@ -827,6 +830,9 @@ func TestJobRunnerPigeonAdvertisesItsHost(t *testing.T) {
 		secret, err := client.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if secret.Immutable == nil || !*secret.Immutable {
+			t.Error("bootstrap secret must be immutable")
 		}
 		got := bootstrapFields(t, secret.Data["bootstrap.yaml"])
 		want := pod.Hostname + ".pigeons." + ns + ".svc.cluster.local"

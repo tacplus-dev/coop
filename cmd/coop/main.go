@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/tacplus-dev/coop/internal/admission"
 	"github.com/tacplus-dev/coop/internal/bootstrap"
 	"github.com/tacplus-dev/coop/internal/coop"
 	loggerchassis "github.com/tacplus-dev/coop/tacplus/chassis/logger"
@@ -42,6 +43,9 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "admission" {
+		return admission.Serve(os.Args[2:])
+	}
 	logger, err := loggerchassis.InstallFromConfig(nil)
 	if err != nil {
 		return fmt.Errorf("init logger: %w", err)
