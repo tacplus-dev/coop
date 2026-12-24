@@ -306,9 +306,8 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 					Containers: []corev1.Container{{
 						Name:  "pigeon",
 						Image: kind.GetImage(),
-						// The fleet references images by mutable tag (operator local
-						// mode, <registry>/schematic/<svc>:local) and pulls Always for
-						// its own pods; a pigeon must not run a stale cached one.
+						// Local mode uses mutable tags and needs a fresh pull.
+						// Admission-enabled fleets supply a pinned digest.
 						ImagePullPolicy: corev1.PullAlways,
 						Env: []corev1.EnvVar{
 							{Name: "KERNEL_BOOTSTRAP_TOKEN_FILE", Value: pigeonMount + "/bootstrap.token"},
@@ -352,7 +351,8 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: "batch/v1", Kind: "Job", Name: created.Name, UID: created.UID, Controller: ptr.To(true),
 			}}},
-		Type: corev1.SecretTypeOpaque,
+		Immutable: ptr.To(true),
+		Type:      corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
 			"bootstrap.token": []byte(bootstrap.GetBase64()),
 			"bootstrap.yaml":  config,
