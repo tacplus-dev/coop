@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -423,6 +424,82 @@ func TestConfigRefusesBadPigeonScheduling(t *testing.T) {
 	}
 }
 
+func TestCreatePigeonStartupCollision(t *testing.T) {
+	for _, collision := range []string{"job", "secret"} {
+		t.Run(collision, func(t *testing.T) {
+			ctx := context.Background()
+			client := fake.NewClientset()
+			h := newBareHarness()
+			h.s.Jobs = &JobRunner{Client: client, Mint: &fakeMint{}, FleetNamespace: "schematic", Now: h.s.Now}
+			cfg := jobsCfg()
+			cfg.Kinds[0].MaxDeadlineMs = 600_000
+			if err := h.s.CoopConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			client.ClearActions()
+			// Seed the incumbent once the generated Job name is known.
+			var incumbent batchv1.Job
+			var secret corev1.Secret
+			client.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				job := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+				job.UID = "created"
+				incumbent.ObjectMeta = metav1.ObjectMeta{Name: job.Name, Namespace: job.Namespace, UID: "incumbent"}
+				if collision == "job" {
+					if err := client.Tracker().Add(&incumbent); err != nil {
+						t.Fatal(err)
+					}
+				}
+				secret.ObjectMeta = metav1.ObjectMeta{Name: job.Name, Namespace: job.Namespace, UID: "old-secret",
+					OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: job.Name, UID: incumbent.UID}}}
+				secret.Data = map[string][]byte{"bootstrap.token": []byte("original")}
+				if err := client.Tracker().Add(&secret); err != nil {
+					t.Fatal(err)
+				}
+				return false, nil, nil
+			})
+
+			_, err := h.s.CreatePigeon(ctx, as(dogAcme, acme), h.request("echo.ping"))
+			wantCode(t, err, codes.Unavailable, "already exists")
+			if len(h.records) != 2 || h.records[0].GetState() != pb.RunState_RUN_STATE_REQUESTED ||
+				h.records[1].GetState() != pb.RunState_RUN_STATE_ENDED || h.records[1].GetEndReason() != pb.EndReason_END_REASON_FAILED {
+				t.Fatalf("unexpected startup records: %v", h.records)
+			}
+			actions := client.Actions()
+			if collision == "job" {
+				if len(actions) != 1 || !actions[0].Matches("create", "jobs") {
+					t.Errorf("expected only Job creation, got %v", actions)
+				}
+				got, err := client.BatchV1().Jobs(incumbent.Namespace).Get(ctx, incumbent.Name, metav1.GetOptions{})
+				if err != nil || !reflect.DeepEqual(got, &incumbent) {
+					t.Errorf("incumbent Job changed: %v, %v", got, err)
+				}
+			} else {
+				if len(actions) != 3 || !actions[1].Matches("create", "secrets") {
+					t.Fatalf("expected one rollback after Secret creation failed, got %v", actions)
+				}
+				wantJobDelete(t, actions[2], incumbent.Namespace, incumbent.Name, "created")
+			}
+			got, err := client.CoreV1().Secrets(secret.Namespace).Get(ctx, secret.Name, metav1.GetOptions{})
+			if err != nil || !reflect.DeepEqual(got, &secret) {
+				t.Errorf("incumbent Secret changed: %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func wantJobDelete(t *testing.T, action k8stesting.Action, ns, name, uid string) {
+	t.Helper()
+	del, ok := action.(k8stesting.DeleteAction)
+	if !ok || !action.Matches("delete", "jobs") || del.GetNamespace() != ns || del.GetName() != name {
+		t.Fatalf("want deletion of Job %s/%s, got %v", ns, name, action)
+	}
+	opts := del.GetDeleteOptions()
+	if ptr.Deref(opts.PropagationPolicy, "") != metav1.DeletePropagationForeground ||
+		opts.Preconditions == nil || string(ptr.Deref(opts.Preconditions.UID, "")) != uid {
+		t.Fatalf("want foreground delete with UID %q, got %v", uid, opts)
+	}
+}
+
 func TestJobRunnerStopCheckReconcile(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewClientset()
@@ -480,6 +557,11 @@ func TestJobRunnerStopCheckReconcile(t *testing.T) {
 	}
 
 	// Reconcile: an orphan Job is deleted; a live run without a Job is returned.
+	client.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		job := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+		job.UID = "uid-" + types.UID(job.Name)
+		return false, nil, nil
+	})
 	orphan := liveRun("01orphan", pb.RunState_RUN_STATE_REQUESTED)
 	if _, err := r.Start(ctx, cfg, orphan, cfg.Kinds[0], nil, ""); err != nil {
 		t.Fatal(err)
@@ -490,10 +572,16 @@ func TestJobRunnerStopCheckReconcile(t *testing.T) {
 	}
 	kept.State = pb.RunState_RUN_STATE_RUNNING
 	lost := liveRun("01lost", pb.RunState_RUN_STATE_STARTING)
+	client.ClearActions()
 	missing, err := r.Reconcile(ctx, cfg, map[string]*pb.LiveRun{"01kept": kept, "01lost": lost, "01ended": liveRun("01ended", pb.RunState_RUN_STATE_ENDED)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	actions := client.Actions()
+	if len(actions) != 2 {
+		t.Fatalf("expected list and orphan delete, got %v", actions)
+	}
+	wantJobDelete(t, actions[1], cfg.PigeonsNamespace, "pigeon-01orphan", "uid-pigeon-01orphan")
 	if len(missing) != 1 || missing[0].GetRunId() != "01lost" {
 		t.Fatalf("missing %v", missing)
 	}
@@ -646,6 +734,7 @@ func TestJobRunnerReconcilesEveryTenantNamespace(t *testing.T) {
 	lost := globexRun("01lost", pb.RunState_RUN_STATE_STARTING)
 	lost.JobNamespace = "tac-seatrials-globex01"
 
+	client.ClearActions()
 	missing, err := r.Reconcile(ctx, cfg, map[string]*pb.LiveRun{"01kept": kept, "01lost": lost, "01stray": stray})
 	if err != nil {
 		t.Fatal(err)

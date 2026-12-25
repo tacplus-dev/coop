@@ -218,8 +218,7 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 	if ns == "" {
 		return "", fmt.Errorf("coop config names no pigeons namespace for %s", run.GetTenantNamespace())
 	}
-	// Pinned before anything is created, so a start that fails part way is
-	// stopped in the namespace it began in.
+	// Pin the namespace so later operations follow the Job across config changes.
 	run.JobNamespace = ns
 	if r.FleetNamespace == "" {
 		return "", errors.New("the runner knows no fleet namespace; pigeons could not resolve kernel or eventbus")
@@ -362,7 +361,10 @@ func (r *JobRunner) Start(ctx context.Context, cfg *pb.Config, run *pb.LiveRun, 
 	if _, err := r.Client.CoreV1().Secrets(ns).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
 		policy := metav1.DeletePropagationForeground
 		// trace: unrelated: the Kubernetes API carries no trace_id.
-		_ = r.Client.BatchV1().Jobs(ns).Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &policy})
+		_ = r.Client.BatchV1().Jobs(ns).Delete(ctx, name, metav1.DeleteOptions{
+			PropagationPolicy: &policy,
+			Preconditions:     &metav1.Preconditions{UID: &created.UID},
+		})
 		return "", fmt.Errorf("creating the run's secret: %w", err)
 	}
 	run.JobName = name
@@ -453,7 +455,10 @@ func (r *JobRunner) Reconcile(ctx context.Context, cfg *pb.Config, live map[stri
 				continue
 			}
 			policy := metav1.DeletePropagationForeground
-			if err := r.Client.BatchV1().Jobs(ns).Delete(ctx, j.Name, metav1.DeleteOptions{PropagationPolicy: &policy}); err != nil && !apierrors.IsNotFound(err) {
+			if err := r.Client.BatchV1().Jobs(ns).Delete(ctx, j.Name, metav1.DeleteOptions{
+				PropagationPolicy: &policy,
+				Preconditions:     &metav1.Preconditions{UID: &j.UID},
+			}); err != nil && !apierrors.IsNotFound(err) {
 				return nil, fmt.Errorf("deleting orphan job %s/%s: %w", ns, j.Name, err)
 			}
 		}

@@ -723,7 +723,7 @@ func TestCreatePigeonCarriesTraceID(t *testing.T) {
 		}
 	}
 
-	// A start that fails ends the run: the stop, the ENDED record and the
+	// A failed Start owns its rollback. The ENDED record and the
 	// FROM_COOP message carry the request's trace too.
 	runner := &traceRunner{failStart: true}
 	hj := jobsHarness(t, runner, mockCfg())
@@ -736,7 +736,9 @@ func TestCreatePigeonCarriesTraceID(t *testing.T) {
 	if strings.Join(runner.starts, ",") != "trace-create" {
 		t.Fatalf("Start carried trace_ids %q", runner.starts)
 	}
-	wantStops(t, runner, "trace-create")
+	if len(runner.stops) != 0 {
+		t.Fatalf("Stop called after failed Start: %q", runner.stops)
+	}
 }
 
 func TestCancelPigeonCarriesTraceID(t *testing.T) {
