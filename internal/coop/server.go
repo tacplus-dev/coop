@@ -271,7 +271,8 @@ func (s *Server) CreatePigeon(ctx context.Context, caller *servicemanager.Caller
 	runner := s.runner(cfg)
 	pigeonID, err := runner.Start(ctx, cfg, run, kind, req.GetTask(), req.GetTraceId())
 	if err != nil {
-		_ = s.end(ctx, run, pb.EndReason_END_REASON_FAILED, "start failed", req.GetTraceId())
+		// Start rolls back its own resources. Stop could delete an incumbent Job.
+		_ = s.recordEnd(ctx, run, pb.EndReason_END_REASON_FAILED, "start failed", req.GetTraceId())
 		return nil, status.Errorf(codes.Unavailable, "starting the pigeon: %v", err)
 	}
 	run.PigeonSpiffeId = pigeonID
@@ -379,6 +380,10 @@ func (s *Server) end(ctx context.Context, run *pb.LiveRun, reason pb.EndReason, 
 			zap.L().Warn("stopping pigeon", zap.String("run", run.GetRunId()), zap.Error(err))
 		}
 	}
+	return s.recordEnd(ctx, run, reason, detail, trace)
+}
+
+func (s *Server) recordEnd(ctx context.Context, run *pb.LiveRun, reason pb.EndReason, detail, trace string) error {
 	if err := s.transition(ctx, run, pb.RunState_RUN_STATE_ENDED, reason, nil, trace); err != nil {
 		return err
 	}
